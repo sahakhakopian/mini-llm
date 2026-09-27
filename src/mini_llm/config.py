@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Literal, TypeVar, get_args, get_origin, get_type_hints
+
+import yaml
+
+T = TypeVar("T")
+
+
+@dataclass
+class ModelConfig:
+    vocab_size: int = 32768
+    dim: int = 768
+    n_layers: int = 12
+    n_heads: int = 12
+    n_kv_heads: int = 4
+    ffn_dim: int = 2048
+    max_seq_len: int = 1024
+    rope_theta: float = 10000.0
+    norm_eps: float = 1e-6
+
+
+def to_dict(obj: Any) -> Any:
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {k: to_dict(v) for k, v in asdict(obj).items()}
+    if isinstance(obj, (list, tuple)):
+        return [to_dict(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: to_dict(v) for k, v in obj.items()}
+    return obj
+
+
+def from_dict(cls: type[T], data: dict[str, Any] | None) -> T:
+    if data is None:
+        return cls()
+    hints = get_type_hints(cls)
+    valid = {f.name for f in fields(cls)}
+    # Fail fast on unknown keys so YAML or CLI override typos are never silently ignored.
+    unknown = set(data) - valid
+    if unknown:
+        raise ValueError(f"Unknown config fields for {cls.__name__}: {sorted(unknown)}")
+
+    kwargs: dict[str, Any] = {}
+    for f in fields(cls):
+        if f.name not in data:
+            continue
+        val = data[f.name]
+        ftype = hints.get(f.name, f.type)
+        origin, args = get_origin(ftype), get_args(ftype)
+        if is_dataclass(ftype) and isinstance(val, dict):
+            kwargs[f.name] = from_dict(ftype, val)
+        elif origin is list and isinstance(val, list) and args and is_dataclass(args[0]):
+            kwargs[f.name] = [from_dict(args[0], x) if isinstance(x, dict) else x for x in val]
+        elif origin is tuple and isinstance(val, list):
+            kwargs[f.name] = tuple(t(v) for t, v in zip(args, val)) if len(args) == len(val) else tuple(val)
+        else:
+            kwargs[f.name] = val
+    return cls(**kwargs)
+
+
+def apply_overrides(data: dict[str, Any], overrides: list[str]) -> dict[str, Any]:
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(f"Override must be 'key=value', got: {item!r}")
+        key, raw_val = item.split("=", 1)
+        cur = data
+        parts = key.split(".")
+        for part in parts[:-1]:
+            if not isinstance(cur.get(part), dict):
+                cur[part] = {}
+            cur = cur[part]
+        # Parse via yaml.safe_load so dotted CLI overrides preserve ints, bools, lists, and nulls.
+        cur[parts[-1]] = yaml.safe_load(raw_val)
+    return data
+
+
+def load_config(cls: type[T], path: str | Path, overrides: list[str] | None = None) -> T:
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    if overrides:
+        apply_overrides(data, overrides)
+    return from_dict(cls, data)
