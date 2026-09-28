@@ -20,6 +20,8 @@ class ModelConfig:
     max_seq_len: int = 1024
     rope_theta: float = 10000.0
     norm_eps: float = 1e-6
+    attn_logit_softcap: float = 50.0
+    final_logit_softcap: float = 30.0
 
 
 def to_dict(obj: Any) -> Any:

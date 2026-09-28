@@ -101,6 +101,15 @@ class Transformer(nn.Module):
         cos, sin = _precompute_rope(cfg.max_seq_len, self.head_dim, cfg.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        std = 1.0 / math.sqrt(self.cfg.dim)
+        nn.init.normal_(self.tok_embed.weight, std=std)
+        nn.init.zeros_(self.lm_head.weight)
+        for layer in self.layers:
+            nn.init.zeros_(layer.attn.o_proj.weight)
+            nn.init.zeros_(layer.ffn.down_proj.weight)
 
     def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor | None = None, labels: torch.Tensor | None = None):
         if position_ids is None:
@@ -111,6 +120,9 @@ class Transformer(nn.Module):
         for layer in self.layers:
             x = layer(x, cos, sin)
         logits = self.lm_head(self.final_norm(x))
+        if self.cfg.final_logit_softcap > 0:
+            cap = self.cfg.final_logit_softcap
+            logits = cap * torch.tanh(logits / cap)
         if labels is None:
             return logits
         loss = F.cross_entropy(logits.float(), labels, ignore_index=-100)
