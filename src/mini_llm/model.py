@@ -23,7 +23,7 @@ class RMSNorm(nn.Module):
 def _precompute_rope(max_seq_len: int, rope_dim: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
     inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim))
     freqs = torch.outer(torch.arange(max_seq_len, dtype=torch.float32), inv_freq)
-    return torch.cos(freqs).bfloat16(), torch.sin(freqs).bfloat16()
+    return torch.cos(freqs), torch.sin(freqs)
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
