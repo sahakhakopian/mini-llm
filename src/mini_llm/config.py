@@ -24,6 +24,17 @@ class ModelConfig:
     final_logit_softcap: float = 30.0
 
 
+@dataclass
+class TokenizerConfig:
+    dataset_name: str = ""
+    dataset_config: str | list[str] | None = None
+    split: str | list[str] = "train"
+    text_field: str = "text"
+    max_docs: int = 50000
+    vocab_size: int = 32768
+    save_path: str = "checkpoints/tokenizer.json"
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}
