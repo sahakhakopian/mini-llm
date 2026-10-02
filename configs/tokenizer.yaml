@@ -1,0 +1,7 @@
+dataset_name: org/pretrain-dataset
+dataset_config: null
+split: train
+text_field: text
+max_docs: 50000
+vocab_size: 32768
+save_path: checkpoints/tokenizer.json

@@ -1,1 +1,40 @@
 from __future__ import annotations
+
+import argparse
+from importlib import import_module
+from typing import Sequence
+
+_COMMANDS: tuple[tuple[str, str, str, str, str, str], ...] = (
+    ("train-tokenizer", "configs/tokenizer.yaml", "Train a byte-level BPE tokenizer", "TokenizerConfig", "mini_llm.tokenizer", "BPETokenizer.train_from_hf"),
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mini-llm", description="LLM training and serving CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, default_cfg, help_text, *_ in _COMMANDS:
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--config", default=default_cfg, help=f"YAML config path (default: {default_cfg})")
+        sp.add_argument(
+            "--override",
+            action="extend",
+            nargs="+",
+            default=[],
+            metavar="KEY=VAL",
+            help="Dotted config overrides (e.g. max_steps=100 model.dim=256)",
+        )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _build_parser().parse_args(argv)
+    spec = {row[0]: row for row in _COMMANDS}[args.command]
+    _, _, _, cfg_cls_name, mod_name, target = spec
+
+    cfg_mod = import_module("mini_llm.config")
+    cfg = cfg_mod.load_config(getattr(cfg_mod, cfg_cls_name), args.config, args.override or None)
+
+    obj = import_module(mod_name)
+    for attr in target.split("."):
+        obj = getattr(obj, attr)
+    obj(cfg)
