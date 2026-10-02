@@ -10,6 +10,7 @@ dependencies = [
     "numpy",
     "pyyaml",
     "pytest",
+    "tiktoken",
 ]
 
 [project.scripts]

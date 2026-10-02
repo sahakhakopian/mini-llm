@@ -145,7 +145,7 @@ class _BaseTokenizer:
                     turn_ids.extend(self.encode(content))
                 turn_ids.append(self.im_end_id)
                 input_ids.extend(turn_ids)
-                labels.extend([-100] * len(turn_ids) if msg.get("loss") is False else turn_ids)
+                labels.extend(turn_ids)
                 input_ids.extend(nl_ids)
                 labels.extend([-100] * len(nl_ids))
             else:
@@ -327,3 +327,31 @@ class BPETokenizer(_BaseTokenizer):
         )
 
 
+class TiktokenTokenizer(_BaseTokenizer):
+    """Tiktoken wrapper appending strict ChatML special tokens after the base vocabulary."""
+
+    def __init__(self, encoding_name: str = "gpt2", special_tokens: Sequence[str] = SPECIAL_TOKENS) -> None:
+        import tiktoken
+
+        self.encoding_name = encoding_name
+        self._enc = tiktoken.get_encoding(encoding_name)
+        self._base_vocab_size = int(self._enc.n_vocab)
+        self._init_specials(special_tokens, offset=self._base_vocab_size)
+
+    @property
+    def vocab_size(self) -> int:
+        return self._base_vocab_size + len(self.special_tokens_list)
+
+    def _encode_chunk(self, chunk: str) -> list[int]:
+        # Treat literal base specials (e.g. <|endoftext|>) as ordinary text rather than raising.
+        return self._enc.encode(chunk, disallowed_special=())
+
+    def _decode_chunk(self, ids: list[int]) -> str:
+        return self._enc.decode(ids)
+
+
+def load_tokenizer(path_or_name: str | Path) -> BPETokenizer | TiktokenTokenizer:
+    spec = str(path_or_name)
+    if spec.startswith("tiktoken:"):
+        return TiktokenTokenizer(spec.split(":", 1)[1])
+    return BPETokenizer.load(spec)
