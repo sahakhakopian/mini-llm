@@ -25,6 +25,21 @@ class ModelConfig:
 
 
 @dataclass
+class DataConfig:
+    dataset_name: str = ""
+    dataset_config: str | list[str] | None = None
+    split: str | list[str] = "train"
+    text_field: str = "text"
+    streaming: bool = True
+    shuffle_buffer_size: int = 10000
+    cache_dir: str = "data/cache"
+    max_docs: int | None = 50000
+    max_tokens_per_batch: int = 8192
+    max_seq_len: int = 1024
+    num_prefetch: int = 4
+
+
+@dataclass
 class TokenizerConfig:
     dataset_name: str = ""
     dataset_config: str | list[str] | None = None
