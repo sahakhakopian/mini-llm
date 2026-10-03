@@ -158,7 +158,7 @@ def pack_documents(docs: Sequence[tuple[np.ndarray, np.ndarray | None]], bos_id:
         input_ids[offset : offset + n] = toks64
         position_ids[offset : offset + n] = np.arange(n, dtype=np.int64)
         # Reset prev_token_ids to bos_id at each doc boundary so bigram/Loom state never leaks across docs.
-        prev_token_ids[offset] = 0
+        prev_token_ids[offset] = bos_id
         if n > 1:
             prev_token_ids[offset + 1 : offset + n] = toks64[:-1]
             # Shift labels left by 1; final token stays -100 to prevent cross-document loss.
