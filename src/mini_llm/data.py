@@ -94,3 +94,56 @@ def _open_hf(cfg, seed: int, streaming: bool | None = None):
     )
 
 
+def _unpack_doc(item: Any) -> tuple[Any, Any]:
+    return (item[0], item[1]) if isinstance(item, tuple) and len(item) == 2 and not isinstance(item[0], (int, np.integer)) else (item, None)
+
+
+def cache_documents(docs_iter: Iterable, cache_dir: str | Path, has_mask: bool = False) -> Path:
+    out_dir = Path(cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    offsets, total = [0], 0
+    with ExitStack() as stack:
+        f_tok = stack.enter_context(open(out_dir / "tokens.bin", "wb"))
+        f_mask = stack.enter_context(open(out_dir / "masks.bin", "wb")) if has_mask else None
+        for item in docs_iter:
+            tokens, mask = item if has_mask else _unpack_doc(item)
+            if len(tokens) == 0:
+                continue
+            arr = np.asarray(tokens, dtype=np.uint32)
+            f_tok.write(arr.tobytes())
+            if f_mask is not None:
+                f_mask.write((np.ones(len(arr), dtype=np.uint8) if mask is None else np.asarray(mask, dtype=np.uint8)).tobytes())
+            total += len(arr)
+            offsets.append(total)
+    np.save(out_dir / "offsets.npy", np.asarray(offsets, dtype=np.int64))
+    return out_dir
+
+
+class CachedDocumentDataset:
+    def __init__(self, cache_dir: str | Path) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.offsets: np.ndarray = np.load(self.cache_dir / "offsets.npy")
+        total, masks_path = (int(self.offsets[-1]) if len(self.offsets) else 0), self.cache_dir / "masks.bin"
+        self.tokens = np.memmap(self.cache_dir / "tokens.bin", dtype=np.uint32, mode="r", shape=(total,)) if total > 0 else np.empty(0, dtype=np.uint32)
+        self.masks = (np.memmap(masks_path, dtype=np.uint8, mode="r", shape=(total,)) if total > 0 else np.empty(0, dtype=np.uint8)) if masks_path.exists() else None
+
+    def __len__(self) -> int:
+        return max(0, len(self.offsets) - 1)
+
+    def __getitem__(self, idx: int) -> tuple[np.ndarray, np.ndarray | None]:
+        s, e = int(self.offsets[idx]), int(self.offsets[idx + 1])
+        return np.array(self.tokens[s:e], dtype=np.int64), (np.array(self.masks[s:e], dtype=np.uint8) if self.masks is not None else None)
+
+    def iter_documents(self, seed: int = 42, shuffle: bool = True, infinite: bool = True) -> Iterator[tuple[np.ndarray, np.ndarray | None]]:
+        if (n := len(self)) == 0:
+            return
+        for epoch in itertools.count():
+            indices = np.arange(n, dtype=np.int64)
+            if shuffle:
+                np.random.default_rng(seed + epoch).shuffle(indices)
+            for idx in indices:
+                yield self[int(idx)]
+            if not infinite:
+                break
+
+
