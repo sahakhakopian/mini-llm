@@ -147,3 +147,179 @@ class CachedDocumentDataset:
                 break
 
 
+def pack_documents(docs: Sequence[tuple[np.ndarray, np.ndarray | None]], bos_id: int, pin_memory: bool = False) -> dict[str, torch.Tensor | int]:
+    total = sum(len(toks) for toks, _ in docs)
+    input_ids, labels = np.empty(total, dtype=np.int64), np.full(total, -100, dtype=np.int64)
+    position_ids, prev_token_ids = np.empty(total, dtype=np.int64), np.empty(total, dtype=np.int64)
+    cu_seqlens = np.zeros(len(docs) + 1, dtype=np.int32)
+    offset = max_seqlen = 0
+    for i, (toks, mask) in enumerate(docs):
+        n, toks64 = len(toks), np.asarray(toks, dtype=np.int64)
+        input_ids[offset : offset + n] = toks64
+        position_ids[offset : offset + n] = np.arange(n, dtype=np.int64)
+        # Reset prev_token_ids to bos_id at each doc boundary so bigram/Loom state never leaks across docs.
+        prev_token_ids[offset] = 0
+        if n > 1:
+            prev_token_ids[offset + 1 : offset + n] = toks64[:-1]
+            # Shift labels left by 1; final token stays -100 to prevent cross-document loss.
+            labels[offset : offset + n - 1] = toks64[1:] if mask is None else np.where(np.asarray(mask, dtype=np.uint8)[1:] != 0, toks64[1:], -100)
+        offset += n
+        cu_seqlens[i + 1] = offset
+        max_seqlen = max(max_seqlen, n)
+    use_pin = pin_memory and torch.cuda.is_available()
+    to_t = lambda arr: torch.from_numpy(arr).pin_memory() if use_pin else torch.from_numpy(arr)
+    return {
+        "input_ids": to_t(input_ids), "labels": to_t(labels), "position_ids": to_t(position_ids),
+        "cu_seqlens": to_t(cu_seqlens), "max_seqlen": int(max_seqlen), "prev_token_ids": to_t(prev_token_ids),
+    }
+
+
+class AsyncPackedDataLoader:
+    """Background-prefetched varlen sequence packer with zero padding tokens."""
+
+    def __init__(
+        self, doc_source: Iterable | Callable[[], Iterator], max_tokens_per_batch: int,
+        bos_id: int, max_seq_len: int | None = None, num_prefetch: int = 4, pin_memory: bool = True,
+    ) -> None:
+        self.doc_source, self.max_tokens_per_batch, self.bos_id = doc_source, int(max_tokens_per_batch), int(bos_id)
+        self.max_seq_len = int(max_seq_len) if max_seq_len is not None else None
+        self.num_prefetch, self.pin_memory = max(1, int(num_prefetch)), pin_memory
+        self._queue: queue.Queue = queue.Queue(maxsize=self.num_prefetch)
+        self._stop, self._thread, self._exhausted = threading.Event(), None, False
+
+    def _start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._exhausted = False
+        self._queue = queue.Queue(maxsize=self.num_prefetch)
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _put(self, item: object) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def _worker(self) -> None:
+        try:
+            raw_iter = self.doc_source() if callable(self.doc_source) else iter(self.doc_source)
+            batch_docs: list[tuple[np.ndarray, np.ndarray | None]] = []
+            cur_len, limit = 0, self.max_tokens_per_batch
+            for item in raw_iter:
+                if self._stop.is_set():
+                    return
+                toks, mask = _unpack_doc(item)
+                toks_arr = np.asarray(toks, dtype=np.int64)[: self.max_seq_len]
+                mask_arr = np.asarray(mask, dtype=np.uint8)[: self.max_seq_len] if mask is not None else None
+                if len(toks_arr) < 2:
+                    continue
+                # Truncate only the final doc to hit max_tokens_per_batch exactly (zero padding tokens).
+                take = min(len(toks_arr), limit - cur_len)
+                batch_docs.append((toks_arr[:take], mask_arr[:take] if mask_arr is not None else None))
+                cur_len += take
+                if cur_len == limit:
+                    if not self._put(pack_documents(batch_docs, self.bos_id, pin_memory=self.pin_memory)):
+                        return
+                    batch_docs, cur_len = [], 0
+            if batch_docs and not self._stop.is_set():
+                self._put(pack_documents(batch_docs, self.bos_id, pin_memory=self.pin_memory))
+        except BaseException as exc:
+            self._put(exc)
+        finally:
+            self._put(_SENTINEL)
+
+    def __iter__(self) -> AsyncPackedDataLoader:
+        self.close()
+        self._start()
+        return self
+
+    def __next__(self) -> dict[str, torch.Tensor | int]:
+        if self._thread is None:
+            self._start()
+        if self._exhausted:
+            raise StopIteration
+        item = self._queue.get()
+        if item is _SENTINEL or isinstance(item, BaseException):
+            self._exhausted = True
+            if isinstance(item, BaseException):
+                raise item
+            raise StopIteration
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def __enter__(self) -> AsyncPackedDataLoader:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _build_packed_loader(
+    cfg, tokenizer: BPETokenizer | TiktokenTokenizer, mode: str,
+    row_to_doc: Callable[[dict], tuple[np.ndarray, np.ndarray | None] | None],
+    has_mask: bool, extra_key: dict[str, Any], seed: int, infinite: bool, pin_memory: bool,
+) -> AsyncPackedDataLoader:
+    cfg = getattr(cfg, "data", cfg)
+    max_docs = getattr(cfg, "max_docs", None)
+
+    def _iter_docs(inf: bool):
+        for epoch in itertools.count():
+            count = 0
+            for row in _open_hf(cfg, seed=seed + epoch, streaming=True):
+                if max_docs is not None and count >= max_docs:
+                    break
+                if (doc := row_to_doc(row)) is not None:
+                    yield doc
+                    count += 1
+            if not inf:
+                break
+
+    if getattr(cfg, "streaming", True):
+        source = lambda: _iter_docs(infinite)
+    else:
+        key = {
+            "mode": mode, "dataset_name": cfg.dataset_name, "dataset_config": getattr(cfg, "dataset_config", None),
+            "split": getattr(cfg, "split", "train"), "max_docs": max_docs, "vocab_size": tokenizer.vocab_size, **extra_key,
+        }
+        cache_dir = Path(getattr(cfg, "cache_dir", "data_cache")) / hashlib.sha256(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()[:16]
+        if not (cache_dir / "offsets.npy").exists():
+            cache_documents(_iter_docs(False), cache_dir, has_mask=has_mask)
+        cached = CachedDocumentDataset(cache_dir)
+        source = lambda: cached.iter_documents(seed=seed, shuffle=True, infinite=infinite)
+    return AsyncPackedDataLoader(
+        source, cfg.max_tokens_per_batch, tokenizer.bos_id,
+        max_seq_len=getattr(cfg, "max_seq_len", None), num_prefetch=getattr(cfg, "num_prefetch", 4), pin_memory=pin_memory,
+    )
+
+
+def build_pretrain_dataloader(
+    cfg, tokenizer: BPETokenizer | TiktokenTokenizer, seed: int = 42, infinite: bool = True, pin_memory: bool = True,
+) -> AsyncPackedDataLoader:
+    data_cfg = getattr(cfg, "data", cfg)
+    text_field = getattr(data_cfg, "text_field", "text")
+
+    def _encode(row: dict) -> tuple[np.ndarray, None] | None:
+        if not (text := extract_row_text(row, text_field)):
+            return None
+        ids = tokenizer.encode(text, add_bos=True, add_eos=True)
+        return (np.asarray(ids, dtype=np.int64), None) if len(ids) >= 2 else None
+
+    return _build_packed_loader(data_cfg, tokenizer, "pretrain", _encode, False, {"text_field": text_field}, seed, infinite, pin_memory)
+
+
