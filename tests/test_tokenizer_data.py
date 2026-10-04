@@ -150,3 +150,91 @@ def test_tiktoken_tokenizer_roundtrip_and_chat_template(spec: str, expected_base
     assert sup[0] == tok.think_start_id and sup[-1] == tok.im_end_id
 
 
+def test_cached_documents_and_packed_dataloader(trained_tokenizer: BPETokenizer, tmp_path):
+    docs = [
+        ([0, 10, 11, 12, 1], [0, 0, 1, 1, 1]),
+        ([0, 20, 21, 1], [0, 1, 1, 1]),
+        ([0, 30, 31, 32, 33, 34, 1], [0, 0, 0, 1, 1, 1, 1]),
+    ]
+    cache_dir = cache_documents(docs, tmp_path / "sft_cache", has_mask=True)
+    assert (cache_dir / "tokens.bin").exists() and (cache_dir / "masks.bin").exists()
+    assert np.load(cache_dir / "offsets.npy").tolist() == [0, 5, 9, 16]
+
+    ds = CachedDocumentDataset(cache_dir)
+    assert len(ds) == 3
+    for i, (exp_toks, exp_mask) in enumerate(docs):
+        toks, mask = ds[i]
+        assert toks.tolist() == exp_toks and mask is not None and mask.tolist() == exp_mask
+
+    # Pretrain packing invariants (zero cross-doc leakage, pos resets, prev_token_ids)
+    raw_docs = [
+        np.array([0, 10, 11, 12, 13, 1], dtype=np.int64),
+        np.array([0, 20, 21, 22, 1], dtype=np.int64),
+        np.array([0, 30, 31, 32, 33, 34, 35, 1], dtype=np.int64),
+    ]
+    with AsyncPackedDataLoader(raw_docs, max_tokens_per_batch=16, bos_id=0, num_prefetch=2, pin_memory=False) as loader:
+        batch = next(iter(loader))
+
+    assert batch["input_ids"].shape == (16,) and batch["cu_seqlens"].dtype == torch.int32
+    cu = batch["cu_seqlens"].tolist()
+    assert cu == [0, 6, 11, 16] and batch["max_seqlen"] == 6
+    for s, e in zip(cu[:-1], cu[1:]):
+        assert batch["position_ids"][s:e].tolist() == list(range(e - s))
+        assert batch["labels"][e - 1].item() == -100
+        assert batch["labels"][s : e - 1].tolist() == batch["input_ids"][s + 1 : e].tolist()
+        assert batch["prev_token_ids"][s].item() == 0
+        assert batch["prev_token_ids"][s + 1 : e].tolist() == batch["input_ids"][s : e - 1].tolist()
+
+    # SFT assistant-only masking inside packed batch
+    msgs = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "thinking": "greet", "content": "Hi!"}]
+    ids, tok_labels = trained_tokenizer.apply_chat_template(msgs, enable_thinking=True)
+    doc = (np.array(ids, dtype=np.int64), np.array([1 if l != -100 else 0 for l in tok_labels], dtype=np.uint8))
+    with AsyncPackedDataLoader([doc, doc], max_tokens_per_batch=len(ids) * 2, bos_id=trained_tokenizer.bos_id, pin_memory=False) as loader:
+        sft_batch = next(iter(loader))
+
+    first_sup = next(i for i, l in enumerate(tok_labels) if l != -100)
+    for start in (0, len(ids)):
+        assert all(sft_batch["labels"][start + k].item() == -100 for k in range(first_sup - 1))
+        assert sft_batch["labels"][start + first_sup - 1].item() == trained_tokenizer.think_start_id
+        assert sft_batch["labels"][start + len(ids) - 1].item() == -100
+
+
+def test_streaming_and_cached_builders(trained_tokenizer: BPETokenizer, tmp_path, monkeypatch):
+    fake_pre = [{"text": f"Doc {i}: the quick brown fox jumps over the lazy dog."} for i in range(12)]
+    fake_sft = [
+        {"messages": [{"role": "user", "content": f"Q {i}"}, {"role": "assistant", "thinking": "t", "content": f"A {i}"}]}
+        for i in range(12)
+    ]
+
+    class _FakeStream(list):
+        def shuffle(self, buffer_size=1000, seed=42):
+            return self
+
+    import datasets
+
+    monkeypatch.setattr(datasets, "get_dataset_config_names", lambda name: ["default"])
+    monkeypatch.setattr(
+        datasets, "load_dataset",
+        lambda name, config=None, split="train", streaming=True: _FakeStream(fake_pre if name == "fake/pre" else fake_sft),
+    )
+
+    for streaming in (True, False):
+        pre_cfg = SimpleNamespace(
+            dataset_name="fake/pre", dataset_config=None, split="train", text_field="text",
+            streaming=streaming, shuffle_buffer_size=10, cache_dir=str(tmp_path / "cache"),
+            max_docs=10, max_tokens_per_batch=32, max_seq_len=64, num_prefetch=2,
+        )
+        with build_pretrain_dataloader(pre_cfg, trained_tokenizer, infinite=False, pin_memory=False) as loader:
+            b = next(iter(loader))
+            assert b["input_ids"].shape == (32,) and b["cu_seqlens"][-1].item() == 32
+
+        sft_cfg = SimpleNamespace(
+            dataset_name="fake/sft", dataset_config=None, split="train", text_field="messages",
+            streaming=streaming, shuffle_buffer_size=10, cache_dir=str(tmp_path / "cache"),
+            max_docs=10, max_tokens_per_batch=40, max_seq_len=64, num_prefetch=2,
+        )
+        with build_sft_dataloader(sft_cfg, trained_tokenizer, enable_thinking=True, infinite=False, pin_memory=False) as loader:
+            b = next(iter(loader))
+            assert b["input_ids"].shape == (40,) and (b["labels"] == -100).any() and (b["labels"] != -100).any()
+
+
