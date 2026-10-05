@@ -40,6 +40,25 @@ class DataConfig:
 
 
 @dataclass
+class OptimConfig:
+    muon_lr: float = 0.023
+    adamw_lr: float = 0.008
+    weight_decay: float = 0.1
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = 1e-10
+    muon_momentum: float = 0.95
+    muon_beta2: float = 0.9
+    muon_ns_steps: int = 5
+    muon_momentum_warmup_steps: int = 300
+    cautious_wd: bool = True
+    grad_clip: float = 1.0
+    wsd_warmup_ratio: float = 0.05
+    wsd_decay_ratio: float = 0.35
+    min_lr_ratio: float = 0.1
+    decay_style: Literal["cosine", "1-sqrt"] = "1-sqrt"
+
+
+@dataclass
 class TokenizerConfig:
     dataset_name: str = ""
     dataset_config: str | list[str] | None = None
