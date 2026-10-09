@@ -210,7 +210,7 @@ class MuonAdamW(torch.optim.Optimizer):
         muon_beta2: float = 0.95,
         ns_steps: int = 5,
         nesterov: bool = True,
-        cautious_wd: bool = False,
+        cautious_wd: bool = True,
         momentum_warmup_steps: int = 0,
     ):
         params = list(params)
