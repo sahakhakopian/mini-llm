@@ -350,3 +350,72 @@ def build_optimizer(model: torch.nn.Module, cfg) -> MuonAdamW:
     )
 
 
+class WSDScheduler:
+    """Warmup-Stable-Decay learning rate scheduler (cosine or 1-sqrt decay)."""
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        total_steps: int,
+        warmup_steps: int = 0,
+        decay_steps: int = 0,
+        min_lr_ratio: float = 0.1,
+        decay_style: str = "cosine",
+    ):
+        self.optimizer = optimizer
+        self.total_steps = max(1, total_steps)
+        self.warmup_steps = max(0, warmup_steps)
+        self.decay_steps = max(0, decay_steps)
+        self.min_lr_ratio = min_lr_ratio
+        self.decay_style = decay_style
+        self.base_lrs = [g["lr"] for g in optimizer.param_groups]
+        self.last_step = 0
+        self._apply(0)
+
+    @classmethod
+    def from_config(cls, optimizer: torch.optim.Optimizer, cfg, total_steps: int) -> WSDScheduler:
+        return cls(
+            optimizer=optimizer,
+            total_steps=total_steps,
+            warmup_steps=int(total_steps * cfg.wsd_warmup_ratio),
+            decay_steps=int(total_steps * cfg.wsd_decay_ratio),
+            min_lr_ratio=cfg.min_lr_ratio,
+            decay_style=cfg.decay_style,
+        )
+
+    def get_lr_multiplier(self, step: int) -> float:
+        if self.warmup_steps > 0 and step < self.warmup_steps:
+            return (step + 1) / self.warmup_steps
+        stable_end = max(self.warmup_steps, self.total_steps - self.decay_steps)
+        if self.decay_steps <= 0 or step < stable_end:
+            return 1.0
+        progress = min(1.0, (step - stable_end) / max(1, self.decay_steps))
+        if self.decay_style == "cosine":
+            decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+        elif self.decay_style in ("1-sqrt", "sqrt"):
+            decay = 1.0 - math.sqrt(progress)
+        else:
+            raise ValueError(f"Unsupported decay_style: {self.decay_style}")
+        return self.min_lr_ratio + (1.0 - self.min_lr_ratio) * decay
+
+    def _apply(self, step: int) -> list[float]:
+        mult = self.get_lr_multiplier(step)
+        lrs = [base * mult for base in self.base_lrs]
+        for group, lr in zip(self.optimizer.param_groups, lrs):
+            group["lr"] = lr
+        return lrs
+
+    def step(self, step: int | None = None) -> list[float]:
+        self.last_step = self.last_step + 1 if step is None else step
+        return self._apply(self.last_step)
+
+    def get_last_lr(self) -> list[float]:
+        return [g["lr"] for g in self.optimizer.param_groups]
+
+    def state_dict(self) -> dict:
+        return {"last_step": self.last_step, "base_lrs": list(self.base_lrs)}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.last_step = state["last_step"]
+        self.base_lrs = list(state["base_lrs"])
+        self._apply(self.last_step)
