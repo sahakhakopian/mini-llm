@@ -59,6 +59,14 @@ class OptimConfig:
 
 
 @dataclass
+class CheckpointConfig:
+    dir: str = "checkpoints/pretrain"
+    save_interval: int = 500
+    keep_last_n: int = 3
+    resume_from: str | None = None
+
+
+@dataclass
 class TokenizerConfig:
     dataset_name: str = ""
     dataset_config: str | list[str] | None = None
