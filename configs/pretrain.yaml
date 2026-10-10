@@ -1,0 +1,47 @@
+model:
+  vocab_size: 32768
+  dim: 768
+  n_layers: 12
+  n_heads: 12
+  n_kv_heads: 4
+  ffn_dim: 2048
+  max_seq_len: 2048
+  sliding_window: 512
+  sliding_window_pattern: SSSF # Repeating per-layer pattern: S=sliding, F=full attention
+
+data:
+  dataset_name: org/pretrain-dataset
+  dataset_config: null
+  split: train
+  text_field: text
+  streaming: true
+  cache_dir: data/cache/pretrain
+  max_docs: null
+  max_tokens_per_batch: 16384 # Packed varlen tokens per micro-batch per rank
+  max_seq_len: 2048
+
+optim:
+  muon_lr: 0.023
+  adamw_lr: 0.008
+  weight_decay: 0.1
+  wsd_warmup_ratio: 0.05
+  wsd_decay_ratio: 0.35
+  decay_style: 1-sqrt
+
+
+log:
+  backend: console
+  project: mini-llm
+  run_name: pretrain
+  log_interval: 10
+
+checkpoint:
+  dir: checkpoints/pretrain
+  save_interval: 500
+  keep_last_n: 3
+
+max_steps: 20000
+grad_accum_steps: 8
+compile_model: false
+seed: 42
+tokenizer_path: checkpoints/tokenizer.json

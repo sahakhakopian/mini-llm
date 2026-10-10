@@ -85,6 +85,21 @@ class TokenizerConfig:
     save_path: str = "checkpoints/tokenizer.json"
 
 
+@dataclass
+class PretrainConfig:
+    model: ModelConfig = field(default_factory=ModelConfig)
+    data: DataConfig = field(default_factory=DataConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    log: LogConfig = field(default_factory=LogConfig)
+    checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
+    max_steps: int = 1000
+    grad_accum_steps: int = 4
+    compile_model: bool = False
+    max_docs_per_batch: int = 64
+    seed: int = 42
+    tokenizer_path: str = "checkpoints/tokenizer.json"
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}
