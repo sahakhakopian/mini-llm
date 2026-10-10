@@ -72,6 +72,118 @@ def _is_distributed() -> bool:
     return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
 
 
+def _fmt_duration(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}h{m:02d}m" if h else (f"{m}m{sec:02d}s" if m else f"{sec}s")
+
+
+class Logger:
+    """Hardware-neutral console and optional W&B training logger."""
+
+    def __init__(
+        self,
+        backend: str = "console",
+        project: str = "mini-llm",
+        run_name: str | None = None,
+        config: Any = None,
+        rank: int = 0,
+        total_steps: int | None = None,
+    ):
+        self.backend = backend
+        self.enabled = rank == 0
+        self._wandb = None
+        self._tty = sys.stdout.isatty()
+        self._total_steps = (
+            total_steps
+            if total_steps is not None
+            else (int(config.max_steps) if getattr(config, "max_steps", None) else None)
+        )
+        self._t_start = self._t_last = time.perf_counter()
+        self._last_step = 0
+
+        if self.enabled and backend == "wandb":
+            import wandb
+
+            self._wandb = wandb
+            wandb.init(project=project, name=run_name, config=to_dict(config) if config is not None else {})
+
+    @classmethod
+    def from_config(cls, log_cfg, config: Any = None, rank: int = 0) -> Logger:
+        return cls(
+            backend=log_cfg.backend, project=log_cfg.project, run_name=log_cfg.run_name,
+            config=config, rank=rank,
+        )
+
+    def _style(self, text: str, code: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self._tty else text
+
+    def log(self, metrics: dict[str, float], step: int) -> None:
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        d_steps = max(1, step - self._last_step)
+        sec_per_step = (now - self._t_last) / d_steps if self._last_step > 0 else (now - self._t_start) / max(1, step)
+        self._t_last, self._last_step = now, step
+
+        dim = lambda s: self._style(s, "2")
+        bold = lambda s: self._style(s, "1")
+        cyan = lambda s: self._style(s, "1;36")
+        green = lambda s: self._style(s, "32")
+
+        if self._total_steps:
+            w = len(str(self._total_steps))
+            parts = [cyan(f"step {step:{w}d}/{self._total_steps}")]
+        else:
+            parts = [cyan(f"step {step:6d}")]
+
+        consumed: set[str] = set()
+        if "loss" in metrics:
+            consumed.add("loss")
+            loss_val = f"{metrics['loss']:.4f}"
+            s = f"{dim('loss')} {bold(loss_val)}"
+            if "lm_loss" in metrics and "mtp_loss" in metrics:
+                consumed.update(("lm_loss", "mtp_loss"))
+                s += dim(f" (lm {metrics['lm_loss']:.4f}, mtp {metrics['mtp_loss']:.4f})")
+            parts.append(s)
+        if "grad_norm" in metrics:
+            consumed.add("grad_norm")
+            parts.append(f"{dim('grad_norm')} {metrics['grad_norm']:.2f}")
+        if "lr" in metrics:
+            consumed.add("lr")
+            parts.append(f"{dim('lr')} {metrics['lr']:.2e}")
+        if "tok_per_s" in metrics:
+            consumed.add("tok_per_s")
+            tok_str = f"{metrics['tok_per_s']:,.0f}"
+            parts.append(f"{green(tok_str)} {dim('tok/s')}")
+
+        for k, v in metrics.items():
+            if k in consumed:
+                continue
+            if k == "reward_acc":
+                parts.append(f"{dim('acc')} {100.0 * v:.1f}%")
+            elif k.endswith("_lr"):
+                parts.append(f"{dim(k)} {v:.2e}")
+            elif isinstance(v, float):
+                parts.append(f"{dim(k)} {v:.4f}")
+            else:
+                parts.append(f"{dim(k)} {v}")
+
+        parts.append(dim(f"{sec_per_step * 1000.0:.0f}ms/step" if sec_per_step < 1.0 else f"{sec_per_step:.2f}s/step"))
+        if self._total_steps and step < self._total_steps:
+            parts.append(f"{dim('eta')} {_fmt_duration(sec_per_step * (self._total_steps - step))}")
+
+        print(dim(" │ ").join(parts), flush=True)
+        if self._wandb is not None:
+            self._wandb.log(metrics, step=step)
+
+    def finish(self) -> None:
+        if self._wandb is not None:
+            self._wandb.finish()
+            self._wandb = None
+
+
 def _resolve_save_dir(path: str | Path, step: int) -> tuple[Path, Path | None]:
     p = Path(path)
     return (p, p.parent) if p.name.startswith("step_") else (p / f"step_{step:07d}", p)

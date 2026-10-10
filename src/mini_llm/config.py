@@ -59,6 +59,14 @@ class OptimConfig:
 
 
 @dataclass
+class LogConfig:
+    backend: Literal["console", "wandb"] = "console"
+    project: str = "mini-llm"
+    run_name: str | None = None
+    log_interval: int = 10
+
+
+@dataclass
 class CheckpointConfig:
     dir: str = "checkpoints/pretrain"
     save_interval: int = 500
