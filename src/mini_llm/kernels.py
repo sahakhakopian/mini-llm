@@ -31,3 +31,32 @@ def triton_qk_norm_rope(
     return _apply(q, q_weight), _apply(k, k_weight)
 
 
+
+@torch.compiler.disable
+def triton_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    if _use_triton(gate):
+        return _TritonSwiGLU.apply(gate, up)
+    return (F.silu(gate.float()) * up.float()).to(gate.dtype)
+
+
+@torch.compiler.disable
+def triton_swiglu_fused(gate_up: torch.Tensor) -> torch.Tensor:
+    if _use_triton(gate_up):
+        return _TritonSwiGLUFused.apply(gate_up)
+    g, u = gate_up.chunk(2, dim=-1)
+    return (F.silu(g.float()) * u.float()).to(gate_up.dtype)
+
+
+@torch.compiler.disable
+def triton_softcap_cross_entropy(
+    logits: torch.Tensor, targets: torch.Tensor, softcap: float = 0.0, ignore_index: int = -100,
+) -> torch.Tensor:
+    if _use_triton(logits):
+        return _TritonSoftcapCrossEntropy.apply(logits, targets, softcap, ignore_index)
+    x = logits.reshape(-1, logits.shape[-1]).float()
+    if softcap > 0.0:
+        x = softcap * torch.tanh(x / softcap)
+    t = targets.reshape(-1)
+    return F.cross_entropy(x, t, ignore_index=ignore_index) if (t != ignore_index).any() else x.sum() * 0.0
+
+
