@@ -60,3 +60,25 @@ def triton_softcap_cross_entropy(
     return F.cross_entropy(x, t, ignore_index=ignore_index) if (t != ignore_index).any() else x.sum() * 0.0
 
 
+
+@torch.compiler.disable
+def triton_xsa_attn_gate(
+    y: torch.Tensor, v: torch.Tensor,
+    xsa_alpha: torch.Tensor | None = None, attn_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if xsa_alpha is None and attn_gate is None:
+        return y
+    if _use_triton(y):
+        return _TritonXSAAttnGate.apply(y, v, xsa_alpha, attn_gate)
+    out = y.float()
+    if xsa_alpha is not None:
+        # Subtract learnable fraction tanh(alpha) of the projection of y onto the token's own value vector v.
+        vf = v.float().repeat_interleave(y.shape[1] // v.shape[1], dim=1)
+        dot = (out * vf).sum(dim=-1, keepdim=True)
+        denom = vf.square().sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        out = out - (torch.tanh(xsa_alpha.float()).view(1, -1, 1) * (dot / denom)) * vf
+    if attn_gate is not None:
+        out = out * (2.0 * torch.sigmoid(attn_gate.float())).unsqueeze(-1)
+    return out.to(y.dtype)
+
+
