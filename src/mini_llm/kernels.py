@@ -82,3 +82,36 @@ def triton_xsa_attn_gate(
     return out.to(y.dtype)
 
 
+
+@torch.compiler.disable
+def triton_loom_shift_norm(
+    M: torch.Tensor, M_prev: torch.Tensor | None,
+    sg_logits: torch.Tensor, valid_mask: torch.Tensor, eps: float = 1e-6,
+) -> torch.Tensor:
+    if _use_triton(M):
+        return _TritonLoomShiftNorm.apply(M, M_prev, sg_logits, valid_mask, eps)
+    mf = M.float()
+    mp = (torch.cat([mf[:1], mf[:-1]], dim=0) if mf.shape[0] > 0 else mf) if M_prev is None else M_prev.float()
+    g = torch.sigmoid(sg_logits.float()).unsqueeze(-1)
+    mixed = torch.where(valid_mask.bool().view(-1, 1, 1), (1.0 - g) * mf + g * mp, mf)
+    return (mixed * torch.rsqrt(mixed.square().mean(dim=(-2, -1), keepdim=True) + eps)).to(M.dtype)
+
+
+@torch.compiler.disable
+def triton_loom_read(q_eff: torch.Tensor, M_tilde: torch.Tensor) -> torch.Tensor:
+    if _use_triton(q_eff):
+        return _TritonLoomRead.apply(q_eff, M_tilde)
+    return torch.bmm(q_eff.float(), M_tilde.float()).to(M_tilde.dtype)
+
+
+@torch.compiler.disable
+def triton_loom_write(
+    M: torch.Tensor | None, write_keys_t: torch.Tensor, gated_content: torch.Tensor,
+) -> torch.Tensor:
+    if _use_triton(write_keys_t):
+        return _TritonLoomWrite.apply(M, write_keys_t, gated_content)
+    prod = torch.bmm(write_keys_t.float(), gated_content.float())
+    target_dtype = M.dtype if M is not None else write_keys_t.dtype
+    return (M.float() + prod).to(target_dtype) if M is not None else prod.to(target_dtype)
+
+
