@@ -115,3 +115,13 @@ def triton_loom_write(
     return (M.float() + prod).to(target_dtype) if M is not None else prod.to(target_dtype)
 
 
+
+@torch.compiler.disable
+def triton_moe_combine(
+    expert_out: torch.Tensor, inv_perm: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    if _use_triton(expert_out):
+        return _TritonMoECombine.apply(expert_out, inv_perm, weights)
+    T, K = inv_perm.shape
+    gathered = expert_out[inv_perm.reshape(-1)].view(T, K, -1)
+    return (gathered.float() * weights.float().unsqueeze(-1)).sum(dim=1).to(expert_out.dtype)
