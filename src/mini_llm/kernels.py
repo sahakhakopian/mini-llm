@@ -125,3 +125,58 @@ def triton_moe_combine(
     T, K = inv_perm.shape
     gathered = expert_out[inv_perm.reshape(-1)].view(T, K, -1)
     return (gathered.float() * weights.float().unsqueeze(-1)).sum(dim=1).to(expert_out.dtype)
+
+def quantize_fp4(weight: torch.Tensor, group_size: int = 64) -> tuple[torch.Tensor, torch.Tensor]:
+    # Pack pairs of 4-bit E2M1 codes (sign | 3-bit midpoint-quantized magnitude) into uint8 bytes.
+    N, K = weight.shape
+    w = weight.float().reshape(N, K // group_size, group_size)
+    scale_dtype = weight.dtype if weight.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    scales = (w.abs().amax(dim=-1) / 6.0).clamp(min=1e-12).to(scale_dtype)
+    w_norm = w / scales.float().unsqueeze(-1)
+    sign = (w_norm < 0).to(torch.uint8) << 3
+    a = w_norm.abs()
+    mag = sum((a >= t).to(torch.uint8) for t in (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0))
+    code = (sign | mag).reshape(N, K)
+    qweight = (code[:, 0::2] | (code[:, 1::2] << 4)).contiguous()
+    return qweight, scales.contiguous()
+
+
+def dequantize_fp4(
+    qweight: torch.Tensor, scales: torch.Tensor, group_size: int = 64, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    N, half_K = qweight.shape
+    K = half_K * 2
+    lut = torch.tensor(_FP4_E2M1_LUT, device=qweight.device, dtype=torch.float32)
+    codes = torch.stack(((qweight & 0x0F).to(torch.int64), (qweight >> 4).to(torch.int64)), dim=-1)
+    w = lut[codes.reshape(N, K // group_size, group_size)] * scales.float().unsqueeze(-1)
+    return w.reshape(N, K).to(dtype)
+
+
+def quantize_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    w = weight.float()
+    scales = (w.abs().amax(dim=-1) / _FP8_E4M3_MAX).clamp(min=1e-12)
+    qweight = (w / scales.unsqueeze(-1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    return qweight.contiguous(), scales.to(torch.float32).contiguous()
+
+
+def dequantize_fp8(
+    qweight: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    return (qweight.float() * scales.float().unsqueeze(-1)).to(dtype)
+
+
+
+def triton_fp4_linear(
+    x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor, group_size: int = 64
+) -> torch.Tensor:
+    if _use_triton(x):
+        return _TritonFP4Linear.apply(x, qweight, scales, group_size)
+    return F.linear(x, dequantize_fp4(qweight, scales, group_size, dtype=x.dtype))
+
+
+def triton_fp8_linear(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    if _use_triton(x):
+        return _TritonFP8Linear.apply(x, qweight, scales)
+    return F.linear(x, dequantize_fp8(qweight, scales, dtype=x.dtype))
+
+
