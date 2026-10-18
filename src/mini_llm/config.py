@@ -25,11 +25,30 @@ class ModelConfig:
     attn_logit_softcap: float = 50.0
     final_logit_softcap: float = 30.0
     bigram_vocab_size: int = 32768
+    mtp_steps: int = 2
+    mtp_loss_weight: float = 0.2
     mup_base_dim: int = 256
     use_value_embeds: bool = True
     use_x0_skip: bool = True
     use_smear_gate: bool = True
     use_attn_gate: bool = True
+    use_xsa: bool = True
+    use_loom: bool = True
+    loom_d_k: int = 24
+    loom_d_r: int = 128
+    loom_rope_dim: int = 16
+    loom_ffn_m_dim: int = 768
+    # Mixture of Experts
+    use_moe: bool = False
+    num_experts: int = 8
+    num_experts_per_tok: int = 2
+    num_shared_experts: int = 1
+    moe_ffn_dim: int = 768
+    moe_aux_loss_coef: float = 0.01
+    moe_z_loss_coef: float = 1e-3
+    moe_use_aux_free_balancing: bool = True
+    moe_bias_update_rate: float = 1e-3
+    moe_layer_freq: int = 1
 
 
 @dataclass
