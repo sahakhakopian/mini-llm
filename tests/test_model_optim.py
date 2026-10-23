@@ -242,3 +242,68 @@ def test_normuon_adamw_wsd_and_checkpoint_roundtrip(tmp_path: Path):
         torch.testing.assert_close(p1, p2, rtol=0.0, atol=0.0)
 
 
+def test_moe_causality_flops_and_pretrain_smoke(tmp_path: Path):
+    set_seed(11)
+    cfg = _tiny_cfg(
+        dim=64, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=128, max_seq_len=64, mtp_steps=1,
+        use_moe=True, num_experts=4, num_experts_per_tok=2, num_shared_experts=1, moe_ffn_dim=64,
+        moe_aux_loss_coef=0.01, moe_z_loss_coef=1e-3, moe_use_aux_free_balancing=True, moe_bias_update_rate=1e-2,
+    )
+    model = Transformer(cfg).to(DEVICE).train()
+    assert isinstance(model.layers[0].ffn, MoELayer)
+    bias_before = model.layers[0].ffn.expert_bias.clone()
+
+    x = torch.randint(1, cfg.vocab_size, (24,), device=DEVICE)
+    pos = torch.arange(24, device=DEVICE)
+    cu = torch.tensor([0, 24], device=DEVICE, dtype=torch.int32)
+    labels = torch.cat([x[1:], torch.tensor([-100], device=DEVICE)])
+
+    with AMP_CTX():
+        out = model(x, pos, cu_seqlens=cu, max_seqlen=24, labels=labels, bos_id=0)
+    assert torch.isfinite(out["loss"]) and out["aux_loss"].item() > 0.0
+    out["loss"].backward()
+    assert model.layers[0].ffn.expert_bias.grad is None
+    assert not torch.equal(model.layers[0].ffn.expert_bias, bias_before)
+
+    # Bitwise causality with MoE + Loom + XSA
+    model.eval()
+    _randomize_zero_init(model, std=0.05)
+    x2 = x.clone()
+    x2[12:] = torch.randint(1, cfg.vocab_size, (12,), device=DEVICE)
+    with torch.no_grad(), AMP_CTX():
+        y1 = model(x, pos, cu_seqlens=cu, max_seqlen=24, bos_id=0)
+        y2 = model(x2, pos, cu_seqlens=cu, max_seqlen=24, bos_id=0)
+    assert (y1[:12] - y2[:12]).abs().max().item() == 0.0
+    assert estimate_flops_per_token(model, 64) > 0.0
+
+    # maybe_enable_fp8 gracefully handles CPU/CUDA
+    fp8_m = maybe_enable_fp8(Transformer(_tiny_cfg(dim=64, n_layers=2, ffn_dim=128, mtp_steps=1)).to(DEVICE), use_fp8=True)
+    with AMP_CTX():
+        fp8_out = fp8_m(x, pos, cu_seqlens=cu, max_seqlen=24, labels=labels)
+    fp8_out["loss"].backward()
+    assert torch.isfinite(fp8_out["loss"])
+
+    # 2-step Pretrain smoke run
+    tok = BPETokenizer().train(["hello world! the quick brown fox jumps over the lazy dog. " * 20], vocab_size=300)
+    tok_path = tmp_path / "tokenizer.json"
+    tok.save(tok_path)
+    raw_docs = [tok.encode("hello world! the quick brown fox jumps over the lazy dog.", add_bos=True, add_eos=True) for _ in range(16)]
+    loader = AsyncPackedDataLoader(
+        doc_source=lambda: ((np.asarray(d, dtype=np.int64), None) for _ in range(10) for d in raw_docs),
+        max_tokens_per_batch=32, bos_id=tok.bos_id, max_seq_len=32, num_prefetch=2, pin_memory=USE_CUDA,
+    )
+    pre_cfg = PretrainConfig(
+        model=_tiny_cfg(vocab_size=tok.vocab_size, dim=64, n_layers=2, ffn_dim=128, max_seq_len=32, mtp_steps=1, use_moe=True, num_experts=4, moe_ffn_dim=64),
+        data=DataConfig(max_tokens_per_batch=32, max_seq_len=32),
+        optim=OptimConfig(muon_lr=0.02, adamw_lr=1e-3),
+        log=LogConfig(backend="console", log_interval=1),
+        checkpoint=CheckpointConfig(dir=str(tmp_path / "ckpts"), save_interval=2, keep_last_n=2),
+        max_steps=2, grad_accum_steps=1, use_fp8=False, use_fsdp2=False, seed=42, tokenizer_path=str(tok_path),
+    )
+    try:
+        res = train_pretrain(pre_cfg, dataloader=loader, tokenizer=tok)
+    finally:
+        loader.close()
+    assert res["step"] == 2 and math.isfinite(res["metrics"]["loss"]) and (tmp_path / "ckpts" / "latest" / "model.pt").exists()
+
+
