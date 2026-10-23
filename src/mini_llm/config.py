@@ -121,6 +121,7 @@ class PretrainConfig:
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
     max_steps: int = 1000
     grad_accum_steps: int = 4
+    use_fp8: bool = False
     compile_model: bool = False
     max_docs_per_batch: int = 64
     seed: int = 42

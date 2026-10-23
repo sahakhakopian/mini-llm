@@ -72,6 +72,43 @@ def _is_distributed() -> bool:
     return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
 
 
+def maybe_enable_fp8(model: nn.Module, use_fp8: bool) -> nn.Module:
+    if not use_fp8:
+        return model
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        print("[fp8] CUDA compute capability >= 8.9 required; skipping FP8.")
+        return model
+
+    from mini_llm.kernels import FastFP8Linear
+
+    # Replace bias-free, 16-aligned hidden Linear layers with delayed-scaling FP8 kernels.
+    def _replace(mod: nn.Module, prefix: str = "") -> None:
+        for name, child in list(mod.named_children()):
+            fqn = f"{prefix}.{name}" if prefix else name
+            if (
+                isinstance(child, nn.Linear)
+                and child.bias is None
+                and child.in_features % 16 == 0
+                and child.out_features % 16 == 0
+                and not any(tok in fqn.lower() for tok in _FP8_EXCLUDE_TOKENS)
+            ):
+                setattr(mod, name, FastFP8Linear(child.in_features, child.out_features, child.weight))
+            else:
+                _replace(child, fqn)
+
+    _replace(model)
+    return model
+
+
+def refresh_fp8_state(model: nn.Module) -> None:
+    """Advance delayed FP8 amax histories and refresh scale factors after each optimizer step."""
+    from mini_llm.kernels import FastFP8Linear
+
+    for mod in model.modules():
+        if isinstance(mod, FastFP8Linear):
+            mod.refresh_fp8_state(init=False)
+
+
 def _fmt_duration(seconds: float) -> str:
     s = max(0, int(round(seconds)))
     h, rem = divmod(s, 3600)
