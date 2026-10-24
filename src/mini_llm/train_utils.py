@@ -72,6 +72,26 @@ def _is_distributed() -> bool:
     return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
 
 
+def apply_fsdp2(
+    model: nn.Module,
+    param_dtype: torch.dtype = torch.bfloat16,
+    reduce_dtype: torch.dtype = torch.float32,
+    mesh: Any = None,
+) -> nn.Module:
+    if not _is_distributed():
+        return model
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    kwargs: dict[str, Any] = {"mp_policy": MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)}
+    if mesh is not None:
+        kwargs["mesh"] = mesh
+    # Shard blocks individually before the root module so FSDP2 overlaps per-layer all-gather.
+    for block in getattr(model, "layers", None) or getattr(model, "blocks", None) or ():
+        fully_shard(block, **kwargs)
+    fully_shard(model, **kwargs)
+    return model
+
+
 def maybe_enable_fp8(model: nn.Module, use_fp8: bool) -> nn.Module:
     if not use_fp8:
         return model

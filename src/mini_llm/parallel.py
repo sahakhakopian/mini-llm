@@ -85,3 +85,40 @@ def build_parallel_state(cfg: ParallelConfig, device_type: str | None = None) ->
     )
 
 
+def apply_tensor_parallel(model: Transformer, tp_mesh: Any, sequence_parallel: bool = False) -> Transformer:
+    """Shard attention heads and FFN channels across tp_mesh using DTensor TP."""
+    tp_size = tp_mesh.size()
+    if tp_size <= 1:
+        return model
+
+    from torch.distributed.tensor.parallel import (
+        ColwiseParallel, RowwiseParallel, SequenceParallel, parallelize_module,
+    )
+
+    ffn_plan = {"gate_up_proj": ColwiseParallel(), "down_proj": RowwiseParallel()}
+    for layer in model.layers:
+        if isinstance(layer.attn, Attention):
+            if layer.attn.n_heads % tp_size != 0 or layer.attn.n_kv_heads % tp_size != 0:
+                raise ValueError(f"Attention heads ({layer.attn.n_heads}, {layer.attn.n_kv_heads}) must divide tp_size ({tp_size})")
+            # Adjust local head counts to match column-sharded QKV output before wrapping.
+            layer.attn.n_heads //= tp_size
+            layer.attn.n_kv_heads //= tp_size
+            layer.attn.q_dim //= tp_size
+            layer.attn.kv_dim //= tp_size
+            parallelize_module(layer.attn, tp_mesh, {"qkv_proj": ColwiseParallel(), "o_proj": RowwiseParallel()})
+
+        if isinstance(layer.ffn, SwiGLU):
+            parallelize_module(layer.ffn, tp_mesh, ffn_plan)
+        elif isinstance(layer.ffn, MoELayer):
+            if layer.ffn.shared_expert is not None:
+                parallelize_module(layer.ffn.shared_expert, tp_mesh, ffn_plan)
+            # TP-shard routed experts only when EP is inactive; otherwise EP owns expert sharding.
+            if layer.ffn.ep_size == 1:
+                for exp in layer.ffn.experts:
+                    parallelize_module(exp, tp_mesh, ffn_plan)
+
+        if sequence_parallel:
+            parallelize_module(layer, tp_mesh, {"attn_norm": SequenceParallel(), "ffn_norm": SequenceParallel()})
+    return model
+
+
