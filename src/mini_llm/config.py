@@ -52,6 +52,18 @@ class ModelConfig:
 
 
 @dataclass
+class ParallelConfig:
+    dp_size: int = 1
+    tp_size: int = 1
+    ep_size: int = 1
+    cp_size: int = 1
+    pp_size: int = 1
+    use_fsdp2: bool = False
+    sequence_parallel: bool = False
+    pp_microbatches: int = 4
+
+
+@dataclass
 class DataConfig:
     dataset_name: str = ""
     dataset_config: str | list[str] | None = None
@@ -117,11 +129,13 @@ class PretrainConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     data: DataConfig = field(default_factory=DataConfig)
     optim: OptimConfig = field(default_factory=OptimConfig)
+    parallel: ParallelConfig = field(default_factory=ParallelConfig)
     log: LogConfig = field(default_factory=LogConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
     max_steps: int = 1000
     grad_accum_steps: int = 4
     use_fp8: bool = False
+    use_fsdp2: bool = False
     compile_model: bool = False
     max_docs_per_batch: int = 64
     seed: int = 42

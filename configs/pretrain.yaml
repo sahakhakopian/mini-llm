@@ -36,6 +36,14 @@ optim:
   wsd_decay_ratio: 0.35
   decay_style: 1-sqrt
 
+parallel:
+  dp_size: 1
+  tp_size: 1
+  ep_size: 1
+  cp_size: 1
+  pp_size: 1
+  use_fsdp2: false
+  sequence_parallel: false
 
 log:
   backend: console
@@ -52,5 +60,6 @@ max_steps: 20000
 grad_accum_steps: 8
 use_fp8: false
 compile_model: false
+use_cuda_graphs: false
 seed: 42
 tokenizer_path: checkpoints/tokenizer.json
