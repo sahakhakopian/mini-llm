@@ -122,3 +122,46 @@ def apply_tensor_parallel(model: Transformer, tp_mesh: Any, sequence_parallel: b
     return model
 
 
+def apply_expert_parallel(model: Transformer, ep_group: Any, ep_rank: int, ep_size: int) -> Transformer:
+    """Shard MoE routed experts evenly across ep_group ranks."""
+    if ep_size <= 1 or ep_group is None:
+        return model
+    for layer in model.layers:
+        if isinstance(layer.ffn, MoELayer):
+            moe = layer.ffn
+            if moe.num_experts % ep_size != 0:
+                raise ValueError(f"num_experts ({moe.num_experts}) must be divisible by ep_size ({ep_size})")
+            local_e = moe.num_experts // ep_size
+            start, end = ep_rank * local_e, (ep_rank + 1) * local_e
+            moe.experts = nn.ModuleList(list(moe.experts)[start:end])
+            moe.ep_group, moe.ep_rank, moe.ep_size = ep_group, ep_rank, ep_size
+            moe.expert_start, moe.expert_end = start, end
+    return model
+
+
+def apply_context_parallel(model: Transformer, cp_group: Any) -> Transformer:
+    """Attach cp_group to attention layers for sequence-sharded KV all-gather."""
+    if cp_group is None:
+        return model
+    for layer in model.layers:
+        if isinstance(layer.attn, (Attention, LoomAttention)):
+            layer.attn.cp_group = cp_group
+    return model
+
+
+def shard_batch_for_cp(batch: dict[str, Any], cp_rank: int, cp_size: int) -> dict[str, Any]:
+    """Slice a packed 1D batch evenly across Context Parallel ranks."""
+    if cp_size <= 1:
+        return batch
+    chunk = int(batch["input_ids"].numel()) // cp_size
+    start, end = cp_rank * chunk, (cp_rank + 1) * chunk
+    return {
+        "input_ids": batch["input_ids"][start:end],
+        "labels": batch["labels"][start:end],
+        "position_ids": batch["position_ids"][start:end],
+        "prev_token_ids": batch["prev_token_ids"][start:end],
+        "cu_seqlens": torch.tensor([0, chunk], dtype=torch.int32),
+        "max_seqlen": chunk,
+    }
+
+
