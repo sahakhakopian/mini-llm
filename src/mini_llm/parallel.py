@@ -165,3 +165,122 @@ def shard_batch_for_cp(batch: dict[str, Any], cp_rank: int, cp_size: int) -> dic
     }
 
 
+def slice_layers_for_pp(model: Transformer, pp_rank: int, pp_size: int) -> tuple[int, int]:
+    """Keep only this pipeline stage's contiguous layer slice on the current rank."""
+    n = len(model.layers)
+    base, rem = divmod(n, pp_size)
+    start = pp_rank * base + min(pp_rank, rem)
+    end = start + base + (1 if pp_rank < rem else 0)
+
+    model.layers = nn.ModuleList(list(model.layers)[start:end])
+    # Drop non-local boundary modules so only first/last stages hold embedding and output heads.
+    if pp_rank > 0:
+        model.tok_embed = nn.Identity()  # type: ignore[assignment]
+        model.bigram_embed = model.smear_gate = model.loom_embed_write = model.value_embeds = None
+    if pp_rank < pp_size - 1:
+        model.final_norm = nn.Identity()  # type: ignore[assignment]
+        model.lm_head = nn.Identity()  # type: ignore[assignment]
+        model.mtp_heads = nn.ModuleList()
+    return start, end
+
+
+class PipelineStageRunner:
+    """Minimal GPipe P2P schedule across pipeline stages."""
+
+    def __init__(self, model: Transformer, pp_rank: int, pp_size: int, pp_group: Any, device: torch.device) -> None:
+        self.model = model
+        self.pp_rank, self.pp_size, self.pp_group, self.device = pp_rank, pp_size, pp_group, device
+        self.is_first, self.is_last = pp_rank == 0, pp_rank == pp_size - 1
+        self.prev_rank = dist.get_global_rank(pp_group, pp_rank - 1) if not self.is_first else -1
+        self.next_rank = dist.get_global_rank(pp_group, pp_rank + 1) if not self.is_last else -1
+
+    def forward_stage(
+        self, h_in: torch.Tensor | None, batch: dict[str, Any], bos_id: int
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
+        pos_ids = batch["position_ids"].to(self.device)
+        cu = batch["cu_seqlens"].to(self.device, dtype=torch.int32)
+        max_s = int(batch["max_seqlen"])
+
+        if self.is_first:
+            h = self.model._embed_tokens(
+                batch["input_ids"].to(self.device), pos_ids,
+                prev_token_ids=batch["prev_token_ids"].to(self.device), bos_id=bos_id,
+            )
+        else:
+            assert h_in is not None
+            h = h_in
+
+        for layer in self.model.layers:
+            h = layer(h, self.model.rope_cos, self.model.rope_sin, pos_ids, cu_seqlens=cu, max_seqlen=max_s)
+
+        if not self.is_last:
+            return h, None
+
+        from mini_llm.kernels import triton_softcap_cross_entropy
+
+        logits = self.model.lm_head(self.model.final_norm(h))
+        lm_loss = triton_softcap_cross_entropy(
+            logits, batch["labels"].to(self.device), softcap=self.model.cfg.final_logit_softcap
+        )
+        aux = [l.ffn.last_aux_loss for l in self.model.layers if isinstance(l.ffn, MoELayer) and l.ffn.last_aux_loss is not None]
+        aux_loss = torch.stack(aux).mean() if aux else torch.zeros_like(lm_loss)
+        total = lm_loss + aux_loss
+        return total, {"loss": total, "lm_loss": lm_loss, "mtp_loss": torch.zeros_like(lm_loss), "aux_loss": aux_loss}
+
+    def run_microbatch(
+        self, batch: dict[str, Any], grad_accum_steps: int, bos_id: int, dtype: torch.dtype | None = None
+    ) -> dict[str, torch.Tensor]:
+        act_dtype = dtype or next(self.model.parameters()).dtype
+        h_in: torch.Tensor | None = None
+        # GPipe P2P handoff: recv upstream activations, send output forward, then pass grads back.
+        if not self.is_first:
+            T = int(batch["input_ids"].numel())
+            h_in = torch.empty((T, self.model.cfg.dim), device=self.device, dtype=act_dtype, requires_grad=True)
+            dist.recv(h_in, src=self.prev_rank, group=self.pp_group)
+
+        out_t, metrics = self.forward_stage(h_in, batch, bos_id)
+
+        if not self.is_last:
+            dist.send(out_t.detach(), dst=self.next_rank, group=self.pp_group)
+            grad_out = torch.empty_like(out_t)
+            dist.recv(grad_out, src=self.next_rank, group=self.pp_group)
+            out_t.backward(grad_out)
+        else:
+            (out_t / grad_accum_steps).backward()
+
+        if not self.is_first and h_in is not None and h_in.grad is not None:
+            dist.send(h_in.grad, dst=self.prev_rank, group=self.pp_group)
+
+        if metrics is not None:
+            return metrics
+        zero = torch.zeros((), device=self.device, dtype=torch.float32)
+        return {"loss": zero, "lm_loss": zero, "mtp_loss": zero, "aux_loss": zero}
+
+
+def apply_parallelism(
+    model: Transformer, cfg: ParallelConfig, pstate: ParallelState, use_fsdp2_override: bool = False
+) -> tuple[nn.Module, PipelineStageRunner | None]:
+    """Apply PP -> EP -> TP -> CP -> FSDP2/DDP in canonical order."""
+    pp_runner: PipelineStageRunner | None = None
+    if pstate.pp_size > 1 and pstate.pp_group is not None:
+        slice_layers_for_pp(model, pstate.pp_rank, pstate.pp_size)
+        device = next(model.parameters()).device
+        pp_runner = PipelineStageRunner(model, pstate.pp_rank, pstate.pp_size, pstate.pp_group, device)
+
+    if pstate.ep_size > 1:
+        apply_expert_parallel(model, pstate.ep_group, pstate.ep_rank, pstate.ep_size)
+    if pstate.tp_size > 1 and pstate.tp_mesh is not None:
+        apply_tensor_parallel(model, pstate.tp_mesh, sequence_parallel=cfg.sequence_parallel)
+    if pstate.cp_size > 1 and pstate.cp_group is not None:
+        apply_context_parallel(model, pstate.cp_group)
+
+    want_fsdp2 = bool(cfg.use_fsdp2 or use_fsdp2_override)
+    if pstate.dp_size > 1 and pstate.dp_mesh is not None:
+        if want_fsdp2:
+            from mini_llm.train_utils import apply_fsdp2
+
+            return apply_fsdp2(model, mesh=pstate.dp_mesh), pp_runner
+        from torch.nn.parallel import DistributedDataParallel as DDP
+
+        return DDP(model, process_group=pstate.dp_mesh.get_group()), pp_runner
+    return model, pp_runner
