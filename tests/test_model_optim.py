@@ -307,3 +307,31 @@ def test_moe_causality_flops_and_pretrain_smoke(tmp_path: Path):
     assert res["step"] == 2 and math.isfinite(res["metrics"]["loss"]) and (tmp_path / "ckpts" / "latest" / "model.pt").exists()
 
 
+@pytest.mark.skipif(not USE_CUDA, reason="CUDA required for static CUDA graphs")
+def test_static_cuda_graph_pretrain_parity():
+    set_seed(7)
+    cfg = _tiny_cfg(dim=128, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=256, max_seq_len=64, mtp_steps=1)
+    m_eager = Transformer(cfg).to(device=DEVICE, dtype=torch.bfloat16)
+    m_graph = Transformer(cfg).to(device=DEVICE, dtype=torch.bfloat16)
+    m_graph.load_state_dict(m_eager.state_dict())
+
+    runner = StaticCUDAGraphRunner(m_graph, max_tokens=64, max_seqlen=64, max_docs=8, grad_accum_steps=1, bos_id=0, device=DEVICE)
+    batches = [
+        pack_documents([(np.arange(1, 33, dtype=np.int64), None), (np.arange(5, 37, dtype=np.int64), None)], bos_id=0),
+        pack_documents([(np.arange(10, 26, dtype=np.int64), None), (np.arange(20, 44, dtype=np.int64), None), (np.arange(30, 54, dtype=np.int64), None)], bos_id=0),
+    ]
+    for b in batches:
+        for p in m_eager.parameters():
+            p.grad = None
+        out_e = m_eager(b["input_ids"].cuda(), b["position_ids"].cuda(), cu_seqlens=b["cu_seqlens"].cuda(), max_seqlen=64, prev_token_ids=b["prev_token_ids"].cuda(), labels=b["labels"].cuda(), bos_id=0)
+        out_e["loss"].backward()
+        if runner.graph is not None:
+            for p in m_graph.parameters():
+                if p.grad is not None:
+                    p.grad.zero_()
+        out_g = runner.run_microbatch(b)
+        assert out_g is not None
+        torch.testing.assert_close(out_g["loss"], out_e["loss"], rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(m_graph.layers[0].attn.o_proj.weight.grad, m_eager.layers[0].attn.o_proj.weight.grad, rtol=2e-2, atol=2e-2)
+
+
