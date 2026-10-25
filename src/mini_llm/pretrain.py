@@ -246,7 +246,7 @@ def train_pretrain(
 
         for step in range(start_step + 1, cfg.max_steps + 1):
             # Keep grad buffers allocated (set_to_none=False) when replaying captured CUDA graphs.
-            optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=not (graph_runner is not None and graph_runner.graph is not None))
             acc = {k: torch.zeros((), device=device, dtype=torch.float32) for k in ("loss", "lm_loss", "mtp_loss", "aux_loss")}
 
             for _ in range(cfg.grad_accum_steps):
