@@ -1,0 +1,38 @@
+init_from: checkpoints/pretrain/latest
+tokenizer_path: checkpoints/tokenizer.json
+
+data:
+  dataset_name: org/sft-dataset
+  dataset_config: null
+  split: train
+  text_field: messages
+  streaming: true
+  cache_dir: data/cache/sft
+  max_docs: null
+  max_tokens_per_batch: 16384 # Packed varlen tokens per micro-batch per rank
+  max_seq_len: 2048
+
+optim:
+  muon_lr: 0.002
+  adamw_lr: 2.0e-4
+  weight_decay: 0.01
+  decay_style: cosine
+  wsd_warmup_ratio: 0.05
+  wsd_decay_ratio: 0.25
+
+log:
+  backend: console
+  project: mini-llm
+  run_name: sft
+  log_interval: 10
+
+checkpoint:
+  dir: checkpoints/sft
+  save_interval: 500
+  keep_last_n: 3
+
+max_steps: 4000
+grad_accum_steps: 4
+use_fp8: false
+enable_thinking: true
+seed: 42

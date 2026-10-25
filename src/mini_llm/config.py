@@ -143,6 +143,23 @@ class PretrainConfig:
     tokenizer_path: str = "checkpoints/tokenizer.json"
 
 
+@dataclass
+class SFTConfig:
+    init_from: str = "checkpoints/pretrain/latest"
+    tokenizer_path: str = "checkpoints/tokenizer.json"
+    data: DataConfig = field(default_factory=DataConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    parallel: ParallelConfig = field(default_factory=ParallelConfig)
+    log: LogConfig = field(default_factory=LogConfig)
+    checkpoint: CheckpointConfig = field(default_factory=lambda: CheckpointConfig(dir="checkpoints/sft"))
+    max_steps: int = 500
+    grad_accum_steps: int = 4
+    use_fp8: bool = False
+    use_fsdp2: bool = False
+    seed: int = 42
+    enable_thinking: bool = True
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}
