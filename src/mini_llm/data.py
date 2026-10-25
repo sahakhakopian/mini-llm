@@ -25,6 +25,69 @@ _ROLE_MAP = {
 }
 
 
+def _extract_content_and_thinking(raw: Any) -> tuple[str, str]:
+    """Normalize string or content-block list into (text, thinking)."""
+    if raw is None or isinstance(raw, str):
+        return raw or "", ""
+    if not isinstance(raw, list):
+        return str(raw), ""
+    texts, thinks = [], []
+    for blk in raw:
+        if isinstance(blk, str):
+            texts.append(blk)
+        elif isinstance(blk, dict):
+            btype = str(blk.get("type", "")).lower()
+            if btype in ("thinking", "reasoning"):
+                if (t := blk.get("thinking") or blk.get("text") or blk.get("content")):
+                    thinks.append(str(t))
+            elif btype == "tool_use":
+                texts.append(f"<tool_call>\n{json.dumps({'name': blk.get('name', ''), 'arguments': blk.get('input', {})}, ensure_ascii=False)}\n</tool_call>")
+            elif btype == "tool_result":
+                texts.append(f"<tool_response>\n{_extract_content_and_thinking(blk.get('content', ''))[0]}\n</tool_response>")
+            elif (t := blk.get("text") or blk.get("content")):
+                texts.append(str(t))
+    return "\n".join(texts), "\n".join(thinks)
+
+
+def _format_tool_calls(tool_calls: Any) -> str:
+    """Serialize structured tool_calls into ChatML <tool_call> blocks."""
+    items = [tool_calls] if isinstance(tool_calls, dict) else (tool_calls if isinstance(tool_calls, list) else [])
+    blocks = []
+    for tc in items:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc["function"] if isinstance(tc.get("function"), dict) else tc
+        if not (name := fn.get("name")):
+            continue
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                pass
+        blocks.append(f"<tool_call>\n{json.dumps({'name': str(name), 'arguments': args}, ensure_ascii=False)}\n</tool_call>")
+    return "\n".join(blocks)
+
+
+def _format_tool_system_prefix(tools: Any) -> str:
+    """Format tool definitions into a <tools> system block."""
+    if not tools:
+        return ""
+    raw = tools.strip() if isinstance(tools, str) else json.dumps(tools, ensure_ascii=False)
+    return "" if not raw or raw in ("[]", "{}") else (raw if "<tools>" in raw else f"<tools>\n{raw}\n</tools>")
+
+
+def _inject_tools(msgs: list[dict], tools: Any) -> list[dict]:
+    if not (prefix := _format_tool_system_prefix(tools)):
+        return msgs
+    if msgs and msgs[0]["role"] == "system":
+        if prefix not in msgs[0]["content"]:
+            msgs[0] = {**msgs[0], "content": f"{msgs[0]['content']}\n\n{prefix}".strip()}
+    else:
+        msgs.insert(0, {"role": "system", "content": prefix})
+    return msgs
+
+
 class _RoundRobinMix:
     """Interleaved stream fallback when Hub configs/splits have differing schemas."""
 
@@ -92,6 +155,45 @@ def _open_hf(cfg, seed: int, streaming: bool | None = None):
         streaming=getattr(cfg, "streaming", True) if streaming is None else streaming,
         seed=seed, shuffle_buffer_size=getattr(cfg, "shuffle_buffer_size", 0),
     )
+
+
+def _normalize_message_list(raw_msgs: list[dict]) -> list[dict]:
+    msgs: list[dict] = []
+    for item in raw_msgs:
+        if not isinstance(item, dict) or (role := _ROLE_MAP.get(str(item.get("role") or item.get("from") or "").lower())) is None:
+            continue
+        content, block_think = _extract_content_and_thinking(item["content"] if "content" in item else item.get("value", ""))
+        if (tc_str := _format_tool_calls(item.get("tool_calls") or item.get("function_call"))):
+            content = f"{content}\n{tc_str}".strip() if content else tc_str
+        if role == "tool" and content and "<tool_response>" not in content:
+            hdr = f"[{item['name']}] " if item.get("name") else ""
+            content = f"<tool_response>\n{hdr}{content}\n</tool_response>"
+        msg: dict[str, Any] = {"role": role, "content": content}
+        if (thinking := item.get("thinking") or item.get("reasoning_content") or item.get("thought") or item.get("reasoning") or block_think):
+            msg["thinking"] = str(thinking)
+        if item.get("loss") is False:
+            msg["loss"] = False
+        msgs.append(msg)
+    return msgs
+
+
+def normalize_sft_example(example: dict) -> list[dict]:
+    """Normalize standard Hub SFT rows (messages, ShareGPT, instruction/prompt/question pairs) to ChatML."""
+    for key in ("messages", "conversations"):
+        if isinstance(example.get(key), list):
+            return _inject_tools(_normalize_message_list(example[key]), example.get("tools"))
+    msgs: list[dict] = [{"role": "system", "content": str(example["system"])}] if example.get("system") else []
+    pairs = (("instruction", ("output", "response")), ("prompt", ("response", "completion", "output")),
+             ("question", ("answer", "response")), ("input", ("output",)))
+    for q_key, a_keys in pairs:
+        if q_key in example and (a_key := next((k for k in a_keys if k in example), None)):
+            user_text = f"{example[q_key]}\n\n{example['input']}" if q_key == "instruction" and example.get("input") else str(example[q_key])
+            asst: dict[str, Any] = {"role": "assistant", "content": str(example[a_key])}
+            if (thinking := example.get("thinking") or example.get("reasoning_content")):
+                asst["thinking"] = str(thinking)
+            msgs.extend([{"role": "user", "content": user_text}, asst])
+            return _inject_tools(msgs, example.get("tools"))
+    raise ValueError(f"Unsupported SFT example keys: {list(example.keys())}")
 
 
 def _unpack_doc(item: Any) -> tuple[Any, Any]:
@@ -321,5 +423,19 @@ def build_pretrain_dataloader(
         return (np.asarray(ids, dtype=np.int64), None) if len(ids) >= 2 else None
 
     return _build_packed_loader(data_cfg, tokenizer, "pretrain", _encode, False, {"text_field": text_field}, seed, infinite, pin_memory)
+
+
+def build_sft_dataloader(
+    cfg, tokenizer: BPETokenizer | TiktokenTokenizer, enable_thinking: bool = True, seed: int = 42, infinite: bool = True, pin_memory: bool = True,
+) -> AsyncPackedDataLoader:
+    data_cfg = getattr(cfg, "data", cfg)
+
+    def _encode(row: dict) -> tuple[np.ndarray, np.ndarray] | None:
+        if not (messages := normalize_sft_example(row)):
+            return None
+        ids, labels = tokenizer.apply_chat_template(messages, add_generation_prompt=False, enable_thinking=enable_thinking)
+        return (np.asarray(ids, dtype=np.int64), np.asarray([1 if l != -100 else 0 for l in labels], dtype=np.uint8)) if len(ids) >= 2 else None
+
+    return _build_packed_loader(data_cfg, tokenizer, "sft", _encode, True, {"enable_thinking": enable_thinking}, seed, infinite, pin_memory)
 
 
