@@ -145,7 +145,7 @@ class _BaseTokenizer:
                     turn_ids.extend(self.encode(content))
                 turn_ids.append(self.im_end_id)
                 input_ids.extend(turn_ids)
-                labels.extend(turn_ids)
+                labels.extend([-100] * len(turn_ids) if msg.get("loss") is False else turn_ids)
                 input_ids.extend(nl_ids)
                 labels.extend([-100] * len(nl_ids))
             else:
