@@ -137,6 +137,7 @@ class PretrainConfig:
     use_fp8: bool = False
     use_fsdp2: bool = False
     compile_model: bool = False
+    use_cuda_graphs: bool = False
     max_docs_per_batch: int = 64
     seed: int = 42
     tokenizer_path: str = "checkpoints/tokenizer.json"
