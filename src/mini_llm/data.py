@@ -439,3 +439,53 @@ def build_sft_dataloader(
     return _build_packed_loader(data_cfg, tokenizer, "sft", _encode, True, {"enable_thinking": enable_thinking}, seed, infinite, pin_memory)
 
 
+def _extract_dpo_triplet(row: dict) -> tuple[list[dict] | str, str, str]:
+    chosen, rejected = row.get("chosen", row.get("accepted")), row.get("rejected")
+    if chosen is None or rejected is None:
+        raise ValueError(f"Unsupported DPO example format: {list(row.keys())}")
+    tools = row.get("tools")
+    if isinstance(chosen, list) and isinstance(rejected, list):
+        c_msgs, r_msgs = _normalize_message_list(chosen), _normalize_message_list(rejected)
+        fmt = lambda m: f"<think>\n{m['thinking']}\n</think>\n{m['content']}" if m.get("thinking") else m["content"]
+        return _inject_tools(c_msgs[:-1], tools), fmt(c_msgs[-1]), fmt(r_msgs[-1])
+    if (prompt_val := row.get("prompt", row.get("question", row.get("input")))) is not None:
+        if isinstance(prompt_val, list):
+            return _inject_tools(_normalize_message_list(prompt_val), tools), str(chosen), str(rejected)
+        return (_inject_tools([{"role": "user", "content": str(prompt_val)}], tools) if tools else str(prompt_val)), str(chosen), str(rejected)
+    marker = "\n\nAssistant:"
+    if isinstance(chosen, str) and isinstance(rejected, str) and marker in chosen and marker in rejected:
+        ci, ri = chosen.rfind(marker) + len(marker), rejected.rfind(marker) + len(marker)
+        return chosen[:ci], chosen[ci:].strip(), rejected[ri:].strip()
+    raise ValueError(f"Unsupported DPO example format: {list(row.keys())}")
+
+
+def load_dpo_dataset(
+    cfg, tokenizer: BPETokenizer | TiktokenTokenizer, max_length: int = 1024, max_prompt_length: int = 512,
+    enable_thinking: bool = False, examples: Iterable[dict] | None = None,
+) -> list[dict]:
+    if examples is None:
+        data_cfg = getattr(cfg, "data", cfg)
+        max_length, max_prompt_length = getattr(cfg, "max_length", max_length), getattr(cfg, "max_prompt_length", max_prompt_length)
+        ds, max_docs = _open_hf(data_cfg, seed=getattr(cfg, "seed", 42)), getattr(data_cfg, "max_docs", None)
+        rows = itertools.islice(ds, max_docs) if max_docs is not None else ds
+    else:
+        rows = examples
+
+    dataset: list[dict] = []
+    for row in rows:
+        prompt, chosen_text, rejected_text = _extract_dpo_triplet(row)
+        prompt_msgs = prompt if isinstance(prompt, list) else [{"role": "user", "content": str(prompt)}]
+        # Avoid duplicating <think> in the prompt when chosen already contains an explicit <think> block.
+        prompt_ids, _ = tokenizer.apply_chat_template(
+            prompt_msgs, add_generation_prompt=True, enable_thinking=enable_thinking and "<think>" not in chosen_text
+        )
+        prompt_ids = prompt_ids[:max_prompt_length]
+        dataset.append({
+            "prompt": tokenizer.decode(prompt_ids, skip_special_tokens=False) if isinstance(prompt, list) else str(prompt),
+            "chosen": chosen_text, "rejected": rejected_text, "prompt_ids": prompt_ids, "prompt_len": len(prompt_ids),
+            "chosen_ids": (prompt_ids + tokenizer.encode(chosen_text) + [tokenizer.end_id])[:max_length],
+            "rejected_ids": (prompt_ids + tokenizer.encode(rejected_text) + [tokenizer.end_id])[:max_length],
+        })
+    return dataset
+
+
