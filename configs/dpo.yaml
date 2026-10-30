@@ -1,0 +1,41 @@
+init_from: checkpoints/sft/latest
+tokenizer_path: checkpoints/tokenizer.json
+
+data:
+  dataset_name: org/preference-dataset
+  dataset_config: null
+  split: train
+  text_field: chosen
+  streaming: true
+  cache_dir: data/cache/dpo
+  max_docs: 100000
+  max_tokens_per_batch: 16384
+  max_seq_len: 2048
+
+optim:
+  muon_lr: 0.001
+  adamw_lr: 5.0e-5
+  weight_decay: 0.01
+  decay_style: cosine
+  wsd_warmup_ratio: 0.1
+  wsd_decay_ratio: 0.2
+
+log:
+  backend: console
+  project: mini-llm
+  run_name: dpo
+  log_interval: 10
+
+checkpoint:
+  dir: checkpoints/dpo
+  save_interval: 250
+  keep_last_n: 3
+
+max_steps: 2000
+grad_accum_steps: 8
+beta: 0.1
+label_smoothing: 0.0
+max_length: 2048
+max_prompt_length: 1024
+batch_size: 8
+seed: 42

@@ -8,6 +8,7 @@ _COMMANDS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("train-tokenizer", "configs/tokenizer.yaml", "Train a byte-level BPE tokenizer", "TokenizerConfig", "mini_llm.tokenizer", "BPETokenizer.train_from_hf"),
     ("pretrain", "configs/pretrain.yaml", "Run LLM pre-training", "PretrainConfig", "mini_llm.pretrain", "train_pretrain"),
     ("sft", "configs/sft.yaml", "Run supervised fine-tuning", "SFTConfig", "mini_llm.sft", "train_sft"),
+    ("dpo", "configs/dpo.yaml", "Run Direct Preference Optimization", "DPOConfig", "mini_llm.dpo", "train_dpo"),
 )
 
 

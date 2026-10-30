@@ -160,6 +160,24 @@ class SFTConfig:
     enable_thinking: bool = True
 
 
+@dataclass
+class DPOConfig:
+    init_from: str = "checkpoints/sft/latest"
+    tokenizer_path: str = "checkpoints/tokenizer.json"
+    data: DataConfig = field(default_factory=DataConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    log: LogConfig = field(default_factory=LogConfig)
+    checkpoint: CheckpointConfig = field(default_factory=lambda: CheckpointConfig(dir="checkpoints/dpo"))
+    max_steps: int = 300
+    grad_accum_steps: int = 4
+    beta: float = 0.1
+    label_smoothing: float = 0.0
+    max_length: int = 1024
+    max_prompt_length: int = 512
+    batch_size: int = 4
+    seed: int = 42
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}
