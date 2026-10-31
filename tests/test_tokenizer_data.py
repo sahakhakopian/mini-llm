@@ -238,3 +238,91 @@ def test_streaming_and_cached_builders(trained_tokenizer: BPETokenizer, tmp_path
             assert b["input_ids"].shape == (40,) and (b["labels"] == -100).any() and (b["labels"] != -100).any()
 
 
+def test_generic_sft_dpo_rlvr_and_multi_config_loading(trained_tokenizer: BPETokenizer, tmp_path, monkeypatch):
+    # SFT formats: messages with tools + reasoning_content + tool_calls + loss=False + content blocks
+    agent_row = {
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "messages": [
+            {"role": "developer", "content": "Be concise."},
+            {"role": "user", "content": [{"type": "text", "text": "Read foo.py"}]},
+            {
+                "role": "assistant", "content": "", "reasoning_content": "Inspect foo.py.",
+                "tool_calls": [{"type": "function", "function": {"name": "read_file", "arguments": '{"path": "foo.py"}'}}],
+                "loss": False,
+            },
+            {"role": "tool", "content": "x = 1"},
+            {"role": "assistant", "content": "foo.py sets x = 1.", "reasoning_content": "Done.", "loss": True},
+        ],
+    }
+    msgs = normalize_sft_example(agent_row)
+    assert msgs[0]["role"] == "system" and "<tools>" in msgs[0]["content"] and "read_file" in msgs[0]["content"]
+    assert msgs[2]["thinking"] == "Inspect foo.py." and "<tool_call>" in msgs[2]["content"] and msgs[2]["loss"] is False
+    assert msgs[3]["role"] == "tool" and "<tool_response>" in msgs[3]["content"]
+
+    ids, labels = trained_tokenizer.apply_chat_template(msgs, enable_thinking=True)
+    supervised = trained_tokenizer.decode([t for t, l in zip(ids, labels) if l != -100], skip_special_tokens=False)
+    assert "foo.py sets x = 1." in supervised and "Inspect foo.py." not in supervised
+    assert labels[ids.index(trained_tokenizer.tool_resp_start_id)] == -100
+
+    # ShareGPT, Alpaca, Q&A SFT formats
+    assert normalize_sft_example({"conversations": [{"from": "human", "value": "Hi"}, {"from": "gpt", "value": "Hey"}]}) == [
+        {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hey"},
+    ]
+    assert normalize_sft_example({"instruction": "Add", "input": "1+1", "output": "2"}) == [
+        {"role": "user", "content": "Add\n\n1+1"}, {"role": "assistant", "content": "2"},
+    ]
+    assert normalize_sft_example({"question": "Capital of France?", "answer": "Paris"}) == [
+        {"role": "user", "content": "Capital of France?"}, {"role": "assistant", "content": "Paris"},
+    ]
+
+    # DPO formats
+    assert _extract_dpo_triplet({"question": "2+2?", "accepted": "4", "rejected": "5"}) == ("2+2?", "4", "5")
+    dpo_rows = load_dpo_dataset(
+        cfg=None, tokenizer=trained_tokenizer, max_length=128, max_prompt_length=64,
+        examples=[
+            {"chosen": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}],
+             "rejected": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Bye."}]},
+            {"chosen": "\n\nHuman: 2+2?\n\nAssistant: 4", "rejected": "\n\nHuman: 2+2?\n\nAssistant: 5"},
+            {"prompt": "Capital of France?", "chosen": "Paris", "rejected": "Lyon"},
+        ],
+    )
+    assert len(dpo_rows) == 3
+    for row in dpo_rows:
+        assert row["chosen_ids"][: row["prompt_len"]] == row["prompt_ids"]
+        assert row["rejected_ids"][: row["prompt_len"]] == row["prompt_ids"]
+        assert row["chosen_ids"] != row["rejected_ids"]
+
+    # RLVR formats: math (#### & \boxed{}), code (assertions & stdin_stdout), local Harbor dir
+    rlvr = load_rlvr_dataset(
+        cfg=None,
+        examples=[
+            {"question": "What is 6*7?", "answer": "6*7 = 42.\n#### 42"},
+            {"problem": "What is 1+1?", "solution": "Therefore \\boxed{2}."},
+            {"prompt": "Write add(a,b)", "tests": ["assert add(1,2) == 3"]},
+            {"prompt": "Echo", "verification_info": '{"inputs": ["3"], "outputs": ["3"]}'},
+        ],
+    )
+    assert rlvr[0] == {"prompt": "What is 6*7?", "answer": "42", "task_type": "math"}
+    assert rlvr[1] == {"prompt": "What is 1+1?", "answer": "2", "task_type": "math"}
+    assert rlvr[2]["task_type"] == "code" and rlvr[2]["tests"] == ["assert add(1,2) == 3"]
+    assert rlvr[3]["task_type"] == "code" and rlvr[3]["tests"] == [{"type": "stdin_stdout", "input": "3", "output": "3"}]
+
+    task_dir = tmp_path / "harbor_task"
+    (task_dir / "environment").mkdir(parents=True)
+    (task_dir / "tests").mkdir(parents=True)
+    (task_dir / "instruction.md").write_text("Create answer.txt with 42.", encoding="utf-8")
+    (task_dir / "task.toml").write_text('name = "sample"\n', encoding="utf-8")
+    harbor_rows = load_rlvr_dataset(SimpleNamespace(data=SimpleNamespace(dataset_name=str(task_dir), max_docs=5), seed=42))
+    assert len(harbor_rows) == 1 and harbor_rows[0]["task_type"] == "harbor" and "42" in harbor_rows[0]["prompt"]
+
+    # Heterogeneous multi-config _load_hf_splits + _RoundRobinMix fallback
+    mix = list(_RoundRobinMix([[{"a": 1}, {"a": 2}], [{"b": 10}]], seed=42))
+    assert len(mix) == 3 and {"a": 1} in mix and {"b": 10} in mix
+
+    import datasets
+
+    monkeypatch.setattr(datasets, "get_dataset_config_names", lambda name: ["cfg_a", "cfg_b"])
+    monkeypatch.setattr(datasets, "load_dataset", lambda name, config=None, split="train", streaming=True: [{"cfg": config}])
+    monkeypatch.setattr(datasets, "interleave_datasets", lambda *a, **kw: (_ for _ in ()).throw(ValueError("schema mismatch")))
+    loaded = list(_load_hf_splits("fake/heterogeneous", None, "train", streaming=True))
+    assert {r["cfg"] for r in loaded} == {"cfg_a", "cfg_b"}

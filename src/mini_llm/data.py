@@ -489,3 +489,85 @@ def load_dpo_dataset(
     return dataset
 
 
+def _normalize_math_answer(raw: str) -> str:
+    if "####" in raw:
+        return raw.split("####")[-1].strip()
+    if "\\boxed{" in raw:
+        # Track brace depth from the last \boxed{ so nested LaTeX expressions parse intact.
+        start, depth = raw.rfind("\\boxed{") + len("\\boxed{"), 1
+        for i in range(start, len(raw)):
+            depth += (raw[i] == "{") - (raw[i] == "}")
+            if depth == 0:
+                return raw[start:i].strip()
+    return raw.strip()
+
+
+def _parse_tests(raw: Any) -> list[Any]:
+    if isinstance(raw, str):
+        if not (s := raw.strip()):
+            return []
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                raw = parser(s)
+                break
+            except Exception:
+                pass
+        else:
+            return [s]
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for k in ("test_cases", "tests"):
+            if isinstance(raw.get(k), list):
+                return raw[k]
+        if isinstance(raw.get("inputs"), list) and isinstance(raw.get("outputs"), list):
+            return [{"type": "stdin_stdout", "input": str(i), "output": str(o)} for i, o in zip(raw["inputs"], raw["outputs"])]
+    return []
+
+
+def load_rlvr_dataset(cfg, examples: Iterable[dict] | None = None, env: Any = None) -> list[dict[str, Any]]:
+    """Load generic verifiable RLVR tasks (math, code with tests, or environment tasks)."""
+    if examples is None:
+        data_cfg = getattr(cfg, "data", cfg)
+        max_docs = getattr(data_cfg, "max_docs", None)
+        if env is not None and hasattr(env, "load_tasks") and (env_tasks := env.load_tasks(max_tasks=max_docs)):
+            return env_tasks
+        ds_name = str(getattr(data_cfg, "dataset_name", "") or "")
+        if ds_name and (local_path := Path(ds_name)).exists() and local_path.is_dir():
+            from mini_llm.envs import HarborEnv
+
+            if (harbor_tasks := HarborEnv(env_id=str(local_path)).load_tasks(max_tasks=max_docs)):
+                return harbor_tasks
+        ds = _open_hf(data_cfg, seed=getattr(cfg, "seed", 42))
+        rows = itertools.islice(ds, max_docs) if max_docs is not None else ds
+    else:
+        rows = examples
+
+    dataset: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("task_dir") or row.get("task_type") in ("harbor", "openenv", "nemo_gym", "env"):
+            if (prompt := str(row.get("prompt") or row.get("instruction") or "").strip()):
+                dataset.append({**row, "prompt": prompt, "task_type": row.get("task_type") or ("harbor" if row.get("task_dir") else "env")})
+            continue
+        raw_tests = next((row[k] for k in ("tests", "test_list", "verification_info") if row.get(k) is not None), None)
+        if raw_tests is not None:
+            prompt = row.get("prompt") or row.get("problem") or row.get("question") or row.get("text")
+            if prompt and (tests := _parse_tests(raw_tests)):
+                ans = row.get("solution") or row.get("code") or row.get("answer") or ""
+                ans = ans[0] if isinstance(ans, list) and ans else ("" if isinstance(ans, list) else ans)
+                dataset.append({
+                    "prompt": str(prompt).strip(), "answer": str(ans).strip(), "tests": tests,
+                    "test_setup_code": str(row.get("test_setup_code") or ""), "task_type": "code",
+                })
+            continue
+        prompt = row.get("prompt") or row.get("question") or row.get("problem")
+        raw_ans = next((row[k] for k in ("answer", "ground_truth", "solution") if row.get(k) is not None), None)
+        if prompt is None and raw_ans is not None and isinstance(row.get("messages"), list):
+            prompt = next(
+                (str(m["content"]) for m in row["messages"]
+                 if isinstance(m, dict) and str(m.get("role", "")).lower() in ("user", "human") and m.get("content")),
+                None,
+            )
+        if prompt is not None and raw_ans is not None:
+            dataset.append({"prompt": str(prompt).strip(), "answer": _normalize_math_answer(str(raw_ans)), "task_type": "math"})
+    return dataset
