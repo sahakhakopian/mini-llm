@@ -7,10 +7,12 @@ requires-python = ">=3.12"
 dependencies = [
     "torch",
     "datasets",
+    "transformers",
     "wandb",
     "numpy",
     "pyyaml",
     "pytest",
+    "httpx",
     "tiktoken",
 ]
 
