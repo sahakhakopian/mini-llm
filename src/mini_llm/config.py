@@ -178,6 +178,18 @@ class DPOConfig:
     seed: int = 42
 
 
+@dataclass
+class EnvConfig:
+    backend: Literal["none", "openenv", "harbor", "nemo_gym", "verifiers", "auto"] = "none"
+    env_id: str | None = None
+    base_url: str | None = None
+    tools: list[str] = field(default_factory=list)
+    max_turns: int = 4
+    timeout_s: float = 5.0
+    use_docker: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}

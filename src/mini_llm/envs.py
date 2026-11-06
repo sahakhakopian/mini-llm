@@ -177,3 +177,110 @@ class RLEnvironment:
     def __exit__(self, *args: Any) -> None: self.close()
 
 
+class _HTTPEnv(RLEnvironment):
+    def __init__(
+        self, base_url: str, env_id: str | None, timeout_s: float, extra: dict[str, Any] | None, auth: bool = False
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.env_id = env_id
+        self.timeout_s = float(timeout_s)
+        self.extra = dict(extra or {})
+        headers = {"Accept": "application/json"}
+        if auth and (tok := self.extra.get("token") or os.environ.get("HF_TOKEN")):
+            headers["Authorization"] = f"Bearer {tok}"
+        self._client = httpx.Client(base_url=self.base_url, timeout=self.timeout_s, headers=headers)
+        self._tools_schema: list[dict[str, Any]] = list(self.extra.get("tools_schema", []))
+
+    def _post(self, path: str, payload: dict[str, Any], fallback: tuple[str, dict[str, Any]] | None = None) -> Any:
+        resp = self._client.post(path, json=payload)
+        if resp.status_code == 404 and fallback is not None:
+            resp = self._client.post(fallback[0], json=fallback[1])
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
+
+    def _step_calls(self, calls: list[dict[str, Any]], fn: Callable[[dict[str, Any]], EnvStep]) -> EnvStep:
+        responses, reward, done, info = [], 0.0, False, {}
+        for c in calls:
+            res = fn(c)
+            responses.append(res.observation)
+            reward, done, info = reward + res.reward, done or res.done, res.info
+            if done:
+                break
+        return EnvStep(_wrap_responses(responses), reward, done, {**info, "tool_calls": len(calls), "responses": responses})
+
+    def close(self) -> None:
+        self._client.close()
+
+
+class OpenEnvClient(_HTTPEnv):
+    """HTTP client for OpenEnv servers and hosted Spaces (`/reset`, `/step`, `/state`)."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        env_id: str | None = None,
+        timeout_s: float = 30.0,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        if not base_url and not env_id:
+            raise ValueError("OpenEnvClient requires `base_url` or `env_id`.")
+        super().__init__(base_url or resolve_hf_space_url(str(env_id)), env_id, timeout_s, extra, auth=True)
+        self._episode_id: str | None = None
+        self._total_reward, self._has_reward = 0.0, False
+
+    def system_prompt(self) -> str:
+        header = 'Emit OpenEnv tool actions using <tool_call>{"name": "<tool>", "arguments": {...}}</tool_call>.'
+        return _tool_prompt(header, self._tools_schema)
+
+    def _parse(self, data: Any) -> EnvStep:
+        d = data if isinstance(data, dict) else {"observation": data}
+        if isinstance(d.get("episode_id"), str):
+            self._episode_id = d["episode_id"]
+        raw_r = d.get("reward")
+        if raw_r is not None:
+            self._has_reward = True
+        info = d["info"] if isinstance(d.get("info"), dict) else {}
+        return EnvStep(
+            observation=_stringify_obs(d.get("observation")),
+            reward=float(raw_r) if raw_r is not None else 0.0,
+            done=bool(d.get("done", False)),
+            info={**info, "has_reward": raw_r is not None},
+        )
+
+    def reset(self, example: dict[str, Any] | None = None) -> EnvStep:
+        self._episode_id, self._total_reward, self._has_reward = None, 0.0, False
+        payload = {k: example[k] for k in ("seed", "task_id", "prompt", "metadata") if example and example.get(k) is not None}
+        data = self._post("/reset", payload)
+        if isinstance(data, dict) and isinstance(data.get("tools"), list):
+            self._tools_schema = data["tools"]
+        return self._parse(data)
+
+    def step(self, action_text: str) -> EnvStep:
+        # Dispatch structured <tool_call> blocks as `call_tool` actions; otherwise submit raw text.
+        ep = {"episode_id": self._episode_id} if self._episode_id else {}
+        if calls := parse_tool_calls(action_text):
+            def _one(c: dict[str, Any]) -> EnvStep:
+                action = {"type": "call_tool", "tool_name": c["name"], "name": c["name"], "arguments": c["arguments"]}
+                res = self._parse(self._post("/step", {"action": action, **ep}))
+                self._total_reward += res.reward
+                return res
+            return self._step_calls(calls, _one)
+        if not (text := action_text.strip()):
+            return EnvStep(done=True, info={"tool_calls": 0})
+        res = self._parse(self._post("/step", {"action": {"text": text}, **ep}))
+        self._total_reward += res.reward
+        obs = _wrap_responses([res.observation]) if res.observation else ""
+        return EnvStep(obs, res.reward, res.done, {**res.info, "tool_calls": 1})
+
+    def state(self) -> dict[str, Any]:
+        resp = self._client.get("/state", params={"episode_id": self._episode_id} if self._episode_id else None)
+        resp.raise_for_status()
+        return data if isinstance((data := resp.json()), dict) else {"state": data}
+
+    def verify(self, trajectory_text: str, example: dict[str, Any] | None = None) -> float:
+        return float(self._total_reward) if self._has_reward else 0.0
+
+    def clone(self) -> OpenEnvClient:
+        return OpenEnvClient(self.base_url, self.env_id, self.timeout_s, self.extra)
+
+
