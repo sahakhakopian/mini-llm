@@ -284,3 +284,167 @@ class OpenEnvClient(_HTTPEnv):
         return OpenEnvClient(self.base_url, self.env_id, self.timeout_s, self.extra)
 
 
+def _parse_harbor_reward(verifier_dir: Path) -> float | None:
+    if (p := verifier_dir / "reward.json").is_file():
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, (int, float)):
+            return float(d)
+        if isinstance(d, dict):
+            if "reward" in d:
+                return float(d["reward"])
+            nums = [float(v) for v in d.values() if isinstance(v, (int, float))]
+            return sum(nums) / len(nums) if nums else None
+    if (p := verifier_dir / "reward.txt").is_file():
+        return float(p.read_text(encoding="utf-8").strip().splitlines()[-1])
+    return None
+
+
+class HarborEnv(RLEnvironment):
+    """Harbor workspace RL environment (`instruction.md`, `task.toml`, `environment/`, `tests/`)."""
+
+    _SCHEMAS = [
+        _schema("bash", "Run a shell command in the workspace.", {"command": "string"}),
+        _schema("python", "Execute Python code in the workspace.", {"code": "string"}),
+        _schema("write_file", "Write text to a relative workspace path.", {"path": "string", "content": "string"}),
+    ]
+
+    def __init__(
+        self,
+        env_id: str | None = None,
+        timeout_s: float = 30.0,
+        use_docker: bool = False,
+        extra: dict[str, Any] | None = None,
+        _resolved_root: Path | None = None,
+    ) -> None:
+        self.env_id, self.timeout_s, self.use_docker, self.extra = env_id, float(timeout_s), bool(use_docker), dict(extra or {})
+        self._root_dir = _resolved_root
+        if self._root_dir is None and env_id:
+            if (p := Path(env_id)).exists():
+                self._root_dir = p.resolve()
+            else:
+                from huggingface_hub import snapshot_download
+
+                rtype = str(self.extra.get("repo_type", "dataset"))
+                self._root_dir = Path(snapshot_download(repo_id=env_id, repo_type=rtype)).resolve()
+        if not self._root_dir:
+            self._task_dirs: list[Path] = []
+        elif (self._root_dir / "instruction.md").is_file():
+            self._task_dirs = [self._root_dir]
+        else:
+            self._task_dirs = sorted(p.parent for p in self._root_dir.rglob("instruction.md") if p.is_file())
+        self._task_dir = self._tmp_root = self._workspace = self._logs_dir = None
+
+    def load_tasks(self, max_tasks: int | None = None) -> list[dict[str, Any]]:
+        return [
+            {
+                "prompt": (d / "instruction.md").read_text(encoding="utf-8").strip(),
+                "task_dir": str(d), "task_id": d.name, "task_type": "harbor",
+                "metadata": tomllib.loads((d / "task.toml").read_text(encoding="utf-8")) if (d / "task.toml").is_file() else {},
+            }
+            for d in (self._task_dirs[:max_tasks] if max_tasks is not None else self._task_dirs)
+        ]
+
+    def system_prompt(self) -> str:
+        header = 'Solve the task in the workspace using <tool_call>{"name": ..., "arguments": {...}}</tool_call>.'
+        return _tool_prompt(header, self._SCHEMAS)
+
+    def reset(self, example: dict[str, Any] | None = None) -> EnvStep:
+        self.close()
+        tdir = (example or {}).get("task_dir")
+        self._task_dir = Path(tdir).resolve() if tdir else (self._task_dirs[0] if self._task_dirs else None)
+        if self._task_dir is None:
+            raise ValueError("HarborEnv requires a task directory or example['task_dir'].")
+        self._tmp_root = Path(tempfile.mkdtemp(prefix="harbor_ep_"))
+        self._workspace, self._logs_dir = self._tmp_root / "workspace", self._tmp_root / "logs" / "verifier"
+        self._workspace.mkdir(parents=True, exist_ok=True)
+        self._logs_dir.mkdir(parents=True, exist_ok=True)
+        if (env_dir := self._task_dir / "environment").is_dir():
+            for child in env_dir.iterdir():
+                if child.name != "Dockerfile":
+                    dst = self._workspace / child.name
+                    shutil.copytree(child, dst, dirs_exist_ok=True) if child.is_dir() else shutil.copy2(child, dst)
+        return EnvStep(info={"task_dir": str(self._task_dir), "workspace": str(self._workspace)})
+
+    def step(self, action_text: str) -> EnvStep:
+        if self._workspace is None:
+            raise RuntimeError("HarborEnv.step() called before reset().")
+        if not (calls := parse_tool_calls(action_text)):
+            return EnvStep(done=True, info={"tool_calls": 0})
+        responses: list[str] = []
+        env_vars = {**os.environ, "WORKSPACE": str(self._workspace), "VERIFIER_LOGS_DIR": str(self._logs_dir)}
+        for c in calls:
+            name, args = c["name"], c["arguments"]
+            if name in ("bash", "shell", "terminal"):
+                cmd = str(args.get("command") or args.get("cmd") or args.get("input") or "")
+                try:
+                    proc = subprocess.run(
+                        ["bash", "-lc", cmd], capture_output=True, text=True,
+                        timeout=self.timeout_s, cwd=str(self._workspace), env=env_vars,
+                    )
+                    responses.append((proc.stdout + proc.stderr).strip()[:2048] or ("OK" if proc.returncode == 0 else "Error"))
+                except subprocess.TimeoutExpired:
+                    responses.append(f"TimeoutError: exceeded {self.timeout_s:.1f}s")
+            elif name == "python":
+                code = str(args.get("code") or args.get("input") or "")
+                ok, out = run_python_sandbox(code, self.timeout_s, cwd=self._workspace)
+                responses.append(out or ("OK" if ok else "Error"))
+            elif name == "write_file":
+                rel, content = str(args.get("path") or ""), str(args.get("content") or "")
+                try:
+                    # Enforce sandbox boundary so relative paths cannot write outside the episode workspace.
+                    target = (self._workspace / rel).resolve()
+                    if not target.is_relative_to(self._workspace.resolve()):
+                        raise ValueError("Path escapes workspace")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                    responses.append(f"Wrote {len(content)} bytes to {rel}")
+                except Exception as exc:
+                    responses.append(f"Error: {exc}")
+            else:
+                responses.append(f"Unknown tool: {name!r}")
+        return EnvStep(_wrap_responses(responses), 0.0, False, {"tool_calls": len(calls), "responses": responses})
+
+    def verify(self, trajectory_text: str, example: dict[str, Any] | None = None) -> float:
+        if not (self._task_dir and self._workspace and self._logs_dir and self._tmp_root):
+            return 0.0
+        tests_dir = self._task_dir / "tests"
+        if not tests_dir.is_dir():
+            return 0.0
+        try:
+            if (tests_dir / "test.sh").is_file():
+                tmp_tests = self._tmp_root / "tests"
+                shutil.copytree(tests_dir, tmp_tests, dirs_exist_ok=True)
+                tmp_sh = tmp_tests / "test.sh"
+                # Rewrite container paths so standard Harbor test scripts execute in the temp workspace.
+                script = tmp_sh.read_text(encoding="utf-8")
+                script = script.replace("/logs/verifier", str(self._logs_dir)).replace("/tests", str(tmp_tests))
+                tmp_sh.write_text(script, encoding="utf-8")
+                env_vars = {
+                    **os.environ, "WORKSPACE": str(self._workspace),
+                    "TESTS_DIR": str(tmp_tests), "VERIFIER_LOGS_DIR": str(self._logs_dir),
+                }
+                proc = subprocess.run(
+                    ["bash", str(tmp_sh)], capture_output=True, text=True,
+                    timeout=self.timeout_s, cwd=str(self._workspace), env=env_vars,
+                )
+                parsed = _parse_harbor_reward(self._logs_dir)
+                return max(0.0, min(1.0, parsed)) if parsed is not None else (1.0 if proc.returncode == 0 else 0.0)
+            if list(tests_dir.glob("test_*.py")):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", str(tests_dir)],
+                    capture_output=True, timeout=self.timeout_s, cwd=str(self._workspace),
+                )
+                return 1.0 if proc.returncode == 0 else 0.0
+        except Exception:
+            return 0.0
+        return 0.0
+
+    def clone(self) -> HarborEnv:
+        return HarborEnv(self.env_id, self.timeout_s, self.use_docker, self.extra, _resolved_root=self._root_dir)
+
+    def close(self) -> None:
+        if self._tmp_root and self._tmp_root.exists():
+            shutil.rmtree(self._tmp_root, ignore_errors=True)
+        self._tmp_root = self._workspace = self._logs_dir = None
+
+
