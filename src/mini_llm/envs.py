@@ -448,3 +448,102 @@ class HarborEnv(RLEnvironment):
         self._tmp_root = self._workspace = self._logs_dir = None
 
 
+class NeMoGymEnv(_HTTPEnv):
+    """HTTP client for NeMo Gym Resources Servers (`/seed_session`, tool endpoints, `/verify`)."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        env_id: str | None = None,
+        tools: Sequence[str] = (),
+        timeout_s: float = 30.0,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        if not base_url:
+            raise ValueError("NeMoGymEnv requires `base_url`.")
+        super().__init__(base_url, env_id, timeout_s, extra)
+        self.tools, self.session_id, self._example = tuple(tools), uuid.uuid4().hex, {}
+
+    def system_prompt(self) -> str:
+        schemas = self._tools_schema or [{"type": "function", "function": {"name": t}} for t in self.tools]
+        return _tool_prompt('Call NeMo Gym tools with <tool_call>{"name": "<tool>", "arguments": {...}}</tool_call>.', schemas)
+
+    def load_tasks(self, max_tasks: int | None = None) -> list[dict[str, Any]]:
+        if not self.env_id:
+            return []
+        from datasets import load_dataset
+
+        split = str(self.extra.get("split", "train"))
+        ds = load_dataset(self.env_id, self.extra.get("dataset_config"), split=split, streaming=True)
+        tasks = []
+        for idx, row in enumerate(ds):
+            if max_tasks is not None and len(tasks) >= max_tasks:
+                break
+            prompt = row.get("prompt") or row.get("problem") or row.get("question")
+            if not prompt and isinstance(row.get("responses_create_params"), dict):
+                inp = row["responses_create_params"].get("input", [])
+                prompt = inp[0].get("content", "") if isinstance(inp, list) and inp else ""
+            if prompt:
+                tasks.append({
+                    "prompt": str(prompt).strip(),
+                    "answer": str(row.get("answer") or row.get("ground_truth") or ""),
+                    "task_id": str(row.get("task_id") or row.get("id") or idx),
+                    "task_type": "nemo_gym",
+                    "verifier_metadata": row.get("verifier_metadata") or {},
+                })
+        return tasks
+
+    def reset(self, example: dict[str, Any] | None = None) -> EnvStep:
+        self.session_id, self._example = uuid.uuid4().hex, dict(example or {})
+        payload = {
+            "resources_session_id": self.session_id,
+            "task_id": str(self._example.get("task_id") or self._example.get("id") or self.session_id),
+            "task_data": self._example,
+            "verifier_metadata": self._example.get("verifier_metadata") or {"answer": self._example.get("answer", "")},
+        }
+        data = self._post("/seed_session", payload, fallback=("/reset", payload))
+        if isinstance(data, dict):
+            if isinstance(data.get("resources_session_id"), str):
+                self.session_id = data["resources_session_id"]
+            if isinstance(data.get("tools"), list):
+                self._tools_schema = data["tools"]
+            return EnvStep(_stringify_obs(data.get("observation")), 0.0, False, data)
+        return EnvStep()
+
+    def step(self, action_text: str) -> EnvStep:
+        if not (calls := parse_tool_calls(action_text)):
+            return EnvStep(done=True, info={"tool_calls": 0})
+
+        def _one(c: dict[str, Any]) -> EnvStep:
+            # NeMo Gym exposes tools at `/<tool>`, with `/step` as a generic 404 fallback.
+            tool, args = c["name"].lstrip("/"), dict(c["arguments"])
+            fb = ("/step", {"resources_session_id": self.session_id, "tool_name": tool, "arguments": args})
+            data = self._post(f"/{tool}", {"resources_session_id": self.session_id, **args}, fallback=fb)
+            if isinstance(data, dict):
+                obs = _stringify_obs(data.get("observation", data.get("result", data)))
+                reward = float(data["reward"]) if data.get("reward") is not None else 0.0
+                return EnvStep(obs, reward, bool(data.get("done", False)))
+            return EnvStep(str(data))
+
+        return self._step_calls(calls, _one)
+
+    def verify(self, trajectory_text: str, example: dict[str, Any] | None = None) -> float:
+        # Score the completed trajectory via NeMo Gym's OpenAI Responses `/verify` contract.
+        ex = example if example is not None else self._example
+        msg = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": trajectory_text}]}
+        data = self._post("/verify", {
+            "resources_session_id": self.session_id,
+            "responses_create_params": {
+                "model": str(self.extra.get("model", "mini-llm")),
+                "input": [{"role": "user", "content": str(ex.get("prompt", ""))}],
+            },
+            "response": {"id": f"resp_{self.session_id}", "output": [msg], "output_text": trajectory_text},
+            "ground_truth": ex.get("answer", ex.get("ground_truth", "")),
+            "verifier_metadata": ex.get("verifier_metadata", {}),
+        })
+        return float(data["reward"]) if isinstance(data, dict) and data.get("reward") is not None else 0.0
+
+    def clone(self) -> NeMoGymEnv:
+        return NeMoGymEnv(self.base_url, self.env_id, self.tools, self.timeout_s, self.extra)
+
+
