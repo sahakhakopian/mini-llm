@@ -735,3 +735,58 @@ class VerifiersEnv(RLEnvironment):
         return VerifiersEnv(self.env_id, self.timeout_s, {**self.extra, "env": self._vf_env})
 
 
+def AutoRLEnv(env_cfg: EnvConfig) -> RLEnvironment:
+    """Auto-detect the RL environment backend (`openenv`, `harbor`, `nemo_gym`, or `verifiers`)."""
+    env_id = env_cfg.env_id
+    if not env_id:
+        if env_cfg.base_url:
+            return OpenEnvClient(base_url=env_cfg.base_url, timeout_s=env_cfg.timeout_s, extra=env_cfg.extra)
+        raise ValueError("AutoRLEnv (`backend='auto'`) requires `env_id` or `base_url`.")
+    p = Path(env_id)
+    if p.exists():
+        if p.is_file() and p.suffix == ".py":
+            return VerifiersEnv(env_id, env_cfg.timeout_s, env_cfg.extra)
+        if (p / "instruction.md").is_file() or any(p.rglob("instruction.md")):
+            return HarborEnv(env_id, env_cfg.timeout_s, env_cfg.use_docker, env_cfg.extra)
+        return VerifiersEnv(env_id, env_cfg.timeout_s, env_cfg.extra)
+    if env_id.startswith(("http://", "https://")):
+        return OpenEnvClient(base_url=env_id, timeout_s=env_cfg.timeout_s, extra=env_cfg.extra)
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=env_cfg.extra.get("token") or os.environ.get("HF_TOKEN"))
+        try:
+            sinfo = api.space_info(env_id)
+            host = env_cfg.base_url or getattr(sinfo, "host", None) or resolve_hf_space_url(env_id)
+            return OpenEnvClient(host, env_id, env_cfg.timeout_s, env_cfg.extra)
+        except Exception:
+            dinfo = api.dataset_info(env_id, files_metadata=False)
+            tags = {t.lower() for t in (dinfo.tags or [])}
+            files = [s.rfilename for s in (dinfo.siblings or [])]
+            if "verifiers" in tags or "vf" in tags:
+                return VerifiersEnv(env_id, env_cfg.timeout_s, {**env_cfg.extra, "repo_type": "dataset"})
+            if "nemo-gym" in tags or "nemo_gym" in tags:
+                return NeMoGymEnv(env_cfg.base_url, env_id, env_cfg.tools, env_cfg.timeout_s, env_cfg.extra)
+            if "harbor" in tags or any(f.endswith(("instruction.md", "task.toml")) for f in files):
+                return HarborEnv(env_id, env_cfg.timeout_s, env_cfg.use_docker, {**env_cfg.extra, "repo_type": "dataset"})
+    except Exception:
+        pass
+    if "/" not in env_id:
+        return VerifiersEnv(env_id, env_cfg.timeout_s, env_cfg.extra)
+    return OpenEnvClient(env_cfg.base_url or resolve_hf_space_url(env_id), env_id, env_cfg.timeout_s, env_cfg.extra)
+
+
+def build_env(env_cfg: EnvConfig | None) -> RLEnvironment | None:
+    """Construct the configured RL environment, or None when backend == 'none'."""
+    if env_cfg is None or env_cfg.backend == "none":
+        return None
+    factories = {
+        "openenv": lambda: OpenEnvClient(env_cfg.base_url, env_cfg.env_id, env_cfg.timeout_s, env_cfg.extra),
+        "harbor": lambda: HarborEnv(env_cfg.env_id, env_cfg.timeout_s, env_cfg.use_docker, env_cfg.extra),
+        "nemo_gym": lambda: NeMoGymEnv(env_cfg.base_url, env_cfg.env_id, env_cfg.tools, env_cfg.timeout_s, env_cfg.extra),
+        "verifiers": lambda: VerifiersEnv(env_cfg.env_id, env_cfg.timeout_s, env_cfg.extra),
+        "auto": lambda: AutoRLEnv(env_cfg),
+    }
+    if env_cfg.backend not in factories:
+        raise ValueError(f"Unknown RL environment backend: {env_cfg.backend!r}")
+    return factories[env_cfg.backend]()
