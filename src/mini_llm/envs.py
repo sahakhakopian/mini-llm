@@ -547,3 +547,191 @@ class NeMoGymEnv(_HTTPEnv):
         return NeMoGymEnv(self.base_url, self.env_id, self.tools, self.timeout_s, self.extra)
 
 
+def _load_verifiers_module(path: Path) -> Any:
+    """Locate and import a Python file exporting `load_environment`."""
+    candidates = [path] if path.is_file() else sorted(path.rglob("*.py"))
+    for fp in candidates:
+        if fp.name.startswith("test_"):
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "def load_environment" not in text:
+            continue
+        mod_name = f"_verifiers_env_{uuid.uuid4().hex[:8]}"
+        spec = importlib.util.spec_from_file_location(mod_name, fp)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if callable(getattr(mod, "load_environment", None)):
+                return mod
+    raise FileNotFoundError(f"No Python module defining `load_environment` found under {path}")
+
+
+class VerifiersEnv(RLEnvironment):
+    """Adapter for `verifiers` RL environments (SingleTurnEnv, MultiTurnEnv, ToolEnv, Rubric)."""
+
+    def __init__(self, env_id: str | None = None, timeout_s: float = 30.0, extra: dict[str, Any] | None = None) -> None:
+        self.env_id, self.timeout_s, self.extra = env_id, float(timeout_s), dict(extra or {})
+        self._vf_env = self.extra.get("env")
+        self._example: dict[str, Any] = {}
+        self._messages: list[dict[str, Any]] = []
+        self._state: dict[str, Any] = {}
+
+    def _get_env(self) -> Any:
+        if self._vf_env is not None:
+            return self._vf_env
+        if not self.env_id:
+            raise ValueError("VerifiersEnv requires `env_id` or `extra={'env': ...}`.")
+        env_kwargs = dict(self.extra.get("env_kwargs") or {})
+        try:
+            import verifiers as vf
+
+            if callable(getattr(vf, "load_environment", None)):
+                self._vf_env = vf.load_environment(self.env_id, **env_kwargs)
+                return self._vf_env
+        except Exception:
+            pass
+        p = Path(self.env_id)
+        if p.exists():
+            self._vf_env = _load_verifiers_module(p).load_environment(**env_kwargs)
+            return self._vf_env
+        if "/" in self.env_id:
+            from huggingface_hub import snapshot_download
+
+            repo_dir = Path(snapshot_download(
+                repo_id=self.env_id,
+                repo_type=str(self.extra.get("repo_type", "dataset")),
+                token=self.extra.get("token") or os.environ.get("HF_TOKEN"),
+            ))
+            self._vf_env = _load_verifiers_module(repo_dir).load_environment(**env_kwargs)
+            return self._vf_env
+        mod = importlib.import_module(self.env_id.replace("-", "_"))
+        self._vf_env = mod.load_environment(**env_kwargs)
+        return self._vf_env
+
+    def system_prompt(self) -> str:
+        vf_env = self._get_env()
+        header = str(getattr(vf_env, "system_prompt", "") or "").strip()
+        schemas = list(getattr(vf_env, "oai_tools", None) or [])
+        if not schemas and isinstance(getattr(vf_env, "tools", None), (list, tuple)):
+            for t in vf_env.tools:
+                if isinstance(t, dict):
+                    schemas.append(t)
+                elif callable(t):
+                    schemas.append({"type": "function", "function": {"name": t.__name__, "description": (t.__doc__ or "").strip()}})
+        if schemas and not header:
+            header = 'Call tools using <tool_call>{"name": ..., "arguments": {...}}</tool_call>.'
+        return _tool_prompt(header, schemas)
+
+    def load_tasks(self, max_tasks: int | None = None) -> list[dict[str, Any]]:
+        vf_env = self._get_env()
+        get_ds = getattr(vf_env, "get_dataset", None)
+        ds = get_ds(n=max_tasks) if callable(get_ds) and "n" in inspect.signature(get_ds).parameters else (get_ds() if callable(get_ds) else getattr(vf_env, "dataset", []))
+        tasks: list[dict[str, Any]] = []
+        for idx, row in enumerate(ds or ()):
+            if max_tasks is not None and len(tasks) >= max_tasks:
+                break
+            raw_prompt = row.get("prompt") or row.get("question") or row.get("problem") or ""
+            if isinstance(raw_prompt, list):
+                prompt = "\n".join(str(m.get("content", "")) for m in raw_prompt if isinstance(m, dict) and m.get("role") != "system").strip()
+            else:
+                prompt = str(raw_prompt).strip()
+            if prompt:
+                tasks.append({
+                    "prompt": prompt,
+                    "answer": str(row.get("answer") or row.get("ground_truth") or ""),
+                    "info": row.get("info") if isinstance(row.get("info"), dict) else {},
+                    "task_id": str(row.get("task_id") or row.get("id") or idx),
+                    "task_type": "verifiers",
+                })
+        return tasks
+
+    def reset(self, example: dict[str, Any] | None = None) -> EnvStep:
+        self._get_env()
+        self._example = dict(example or {})
+        prompt = str(self._example.get("prompt", ""))
+        self._messages = [{"role": "user", "content": prompt}] if prompt else []
+        self._state = {
+            "prompt": list(self._messages),
+            "answer": str(self._example.get("answer", "")),
+            "info": dict(self._example.get("info") or {}),
+            "turn": 0,
+        }
+        return EnvStep()
+
+    def step(self, action_text: str) -> EnvStep:
+        vf_env = self._get_env()
+        calls = parse_tool_calls(action_text)
+        asst_msg: dict[str, Any] = {"role": "assistant", "content": action_text}
+        if calls:
+            # Expose parsed ChatML tool calls in OpenAI format so verifiers ToolEnv can execute them.
+            asst_msg["tool_calls"] = [
+                {"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
+                for i, c in enumerate(calls)
+            ]
+        self._messages.append(asst_msg)
+        self._state["turn"] = int(self._state.get("turn", 0)) + 1
+
+        is_done_fn = getattr(vf_env, "is_completed", None)
+        if callable(is_done_fn) and bool(_run_sync(is_done_fn(self._messages, self._state))):
+            return EnvStep(done=True, info={"tool_calls": len(calls)})
+
+        env_resp_fn = getattr(vf_env, "env_response", None)
+        if not callable(env_resp_fn):
+            return EnvStep(done=True, info={"tool_calls": len(calls)})
+
+        res = _run_sync(env_resp_fn(self._messages, self._state))
+        if isinstance(res, tuple) and len(res) == 2:
+            env_msgs, new_state = res
+            if isinstance(new_state, dict):
+                self._state = new_state
+        else:
+            env_msgs = res
+        env_msgs = [env_msgs] if isinstance(env_msgs, dict) else list(env_msgs or [])
+        self._messages.extend(env_msgs)
+
+        obs_parts = [_stringify_obs(m.get("content", m)) for m in env_msgs if m]
+        if not obs_parts:
+            return EnvStep(done=True, info={"tool_calls": len(calls)})
+        is_tool = any(isinstance(m, dict) and m.get("role") == "tool" for m in env_msgs)
+        obs = _wrap_responses(obs_parts) if is_tool else "\n".join(obs_parts)
+        done = bool(_run_sync(is_done_fn(self._messages, self._state))) if callable(is_done_fn) else False
+        return EnvStep(obs, 0.0, done, {"tool_calls": len(calls), "responses": obs_parts})
+
+    def verify(self, trajectory_text: str, example: dict[str, Any] | None = None) -> float:
+        vf_env = self._get_env()
+        rubric = getattr(vf_env, "rubric", None)
+        if rubric is None:
+            return 0.0
+        ex = example if example is not None else self._example
+        prompt = self._state.get("prompt") or [{"role": "user", "content": str(ex.get("prompt", ""))}]
+        completion = self._messages[len(prompt):] if len(self._messages) > len(prompt) else [{"role": "assistant", "content": trajectory_text}]
+        answer = str(ex.get("answer", self._state.get("answer", "")))
+        info = ex.get("info") if isinstance(ex.get("info"), dict) else self._state.get("info", {})
+
+        score_fn = getattr(rubric, "score_rollout", None)
+        if callable(score_fn):
+            out = _run_sync(score_fn(prompt=prompt, completion=completion, answer=answer, state=self._state, info=info))
+            if isinstance(out, (int, float)):
+                return float(out)
+            if isinstance(out, dict):
+                return float(out.get("reward", 0.0))
+            if hasattr(out, "reward"):
+                return float(out.reward)
+
+        funcs = list(getattr(rubric, "reward_funcs", None) or [])
+        weights = list(getattr(rubric, "reward_weights", None) or [1.0] * len(funcs))
+        total = 0.0
+        ctx = {"prompt": prompt, "completion": completion, "answer": answer, "state": self._state, "info": info, "parser": getattr(rubric, "parser", None)}
+        for fn, w in zip(funcs, weights):
+            params = inspect.signature(fn).parameters
+            kwargs = {k: v for k, v in ctx.items() if k in params}
+            total += float(w) * float(_run_sync(fn(**kwargs)))
+        return total
+
+    def clone(self) -> VerifiersEnv:
+        return VerifiersEnv(self.env_id, self.timeout_s, {**self.extra, "env": self._vf_env})
+
+
