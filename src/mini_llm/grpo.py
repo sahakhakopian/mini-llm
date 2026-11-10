@@ -542,7 +542,7 @@ def train_grpo(
             batch_ex = [rng.choice(examples) for _ in range(cfg.batch_size)]
             expanded_prompts, expanded_examples = [], []
             for ex in batch_ex:
-                pids = build_chat_prompt_ids(tokenizer, ex, env=env, enable_thinking=False)
+                pids = build_chat_prompt_ids(tokenizer, ex, env=env, enable_thinking=cfg.enable_thinking)
                 for _ in range(cfg.num_generations):
                     expanded_prompts.append(pids)
                     expanded_examples.append(ex)
