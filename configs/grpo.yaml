@@ -1,0 +1,57 @@
+init_from: checkpoints/dpo/latest
+tokenizer_path: checkpoints/tokenizer.json
+
+data:
+  dataset_name: org/rlvr-dataset
+  dataset_config: null
+  split: train
+  text_field: problem
+  streaming: false
+  cache_dir: data/cache/grpo
+  max_docs: null
+  max_tokens_per_batch: 16384
+  max_seq_len: 2048
+
+env:
+  backend: none
+  env_id: null
+  base_url: null
+  tools: []
+  max_turns: 4
+  timeout_s: 30.0
+  use_docker: false
+
+optim:
+  muon_lr: 0.001
+  adamw_lr: 1.0e-5
+  weight_decay: 0.01
+  decay_style: cosine
+  wsd_warmup_ratio: 0.1
+  wsd_decay_ratio: 0.2
+
+log:
+  backend: console
+  project: mini-llm
+  run_name: grpo
+  log_interval: 5
+
+checkpoint:
+  dir: checkpoints/grpo
+  save_interval: 200
+  keep_last_n: 3
+
+max_steps: 1000
+num_generations: 8
+num_iterations: 2
+mini_batch_size: 16
+max_new_tokens: 1024
+temperature: 0.8
+top_p: 0.95
+clip_eps_low: 0.2
+clip_eps_high: 0.28
+importance_sampling: gspo
+kl_beta: 0.0
+batch_size: 8
+reward_type: auto
+enable_thinking: true
+seed: 42

@@ -190,6 +190,28 @@ class EnvConfig:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class GRPOConfig:
+    init_from: str = "checkpoints/dpo/latest"
+    tokenizer_path: str = "checkpoints/tokenizer.json"
+    data: DataConfig = field(default_factory=DataConfig)
+    env: EnvConfig = field(default_factory=EnvConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    log: LogConfig = field(default_factory=LogConfig)
+    checkpoint: CheckpointConfig = field(default_factory=lambda: CheckpointConfig(dir="checkpoints/grpo"))
+    max_steps: int = 200
+    num_generations: int = 4
+    max_new_tokens: int = 256
+    temperature: float = 0.8
+    top_p: float = 0.95
+    clip_eps: float = 0.2
+    kl_beta: float = 0.0
+    batch_size: int = 4
+    reward_type: str = "auto"
+    enable_thinking: bool = True
+    seed: int = 42
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}
