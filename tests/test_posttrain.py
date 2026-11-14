@@ -155,3 +155,269 @@ def test_sft_and_dpo_smoke(tmp_path: Path) -> None:
     assert 0.0 <= res_dpo["metrics"]["reward_acc"] <= 1.0 and _params_changed(dpo_dir / "latest", init_sd)
 
 
+def test_grpo_rewards_and_smoke(tmp_path: Path) -> None:
+    # Verifiable math/format/code rewards
+    assert compute_reward("<think>2+2=4</think> \\boxed{4}", "4", "math") == pytest.approx(1.0)
+    assert compute_reward("The total is #### 42", "42", "math") == pytest.approx(0.8)
+    assert compute_reward("<think>guess</think> 99", "42", "math") == pytest.approx(0.2)
+    assert compute_reward("<think>ok</think> done", "42", "format") == pytest.approx(1.0)
+    assert compute_reward("\\boxed{1,200.0}", "1200", "exact") == pytest.approx(1.0)
+
+    good_code = "<think>add</think>\n```python\ndef add(a, b):\n    return a + b\n```"
+    assert verify_code_solution(good_code, ["assert add(2, 3) == 5"]) == 1.0
+    assert verify_code_solution(good_code, [{"type": "function_call", "fn_name": "add", "input": [4, 6], "output": 10}]) == 1.0
+    stdin_code = "```python\nprint(int(input()) * 3)\n```"
+    assert verify_code_solution(stdin_code, [{"type": "stdin_stdout", "input": "7\n", "output": "21"}]) == 1.0
+    assert compute_reward(good_code, {"tests": ["assert add(2, 3) == 5"], "task_type": "code"}, "auto") == pytest.approx(1.0)
+
+    # parse_tool_calls + assistant-only masking
+    assert parse_tool_calls('<tool_call>{"name": "add", "arguments": {"a": 2, "b": 2}}</tool_call>')[0]["name"] == "add"
+
+    packed = pack_masked_completion_sequences([([10, 11, 12, 13, 14, 15], [0, 0, 1, 0, 0, 1])], bos_id=0, device=torch.device("cpu"))
+    assert packed["labels"].tolist() == [-100, 12, -100, -100, 15, -100]
+
+    # DAPO clip-higher + GSPO sequence-level ratio verification
+    old_lp = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0])
+    # Seq 0 (3 tokens): mean log diff = log(1.25) -> ratio 1.25 (unclipped under clip_eps_high=0.28, clipped under 0.2)
+    # Seq 1 (2 tokens): mean log diff = log(1.50) -> ratio 1.50 (clipped to 1.28)
+    pi_lp = torch.tensor([math.log(1.25)] * 3 + [math.log(1.50)] * 2, requires_grad=True)
+    sids = torch.tensor([0, 0, 0, 1, 1])
+    valid = torch.ones(5, dtype=torch.bool)
+    adv = torch.tensor([1.0, 1.0])
+    loss_gspo, kl_gspo, cfrac = compute_grpo_loss(pi_lp, old_lp, None, adv, sids, valid, 2, 0.2, 0.28, 0.0, "gspo")
+    assert kl_gspo == 0.0 and cfrac == pytest.approx(2.0 / 5.0)
+    assert loss_gspo.item() == pytest.approx(-(3 * 1.25 + 2 * 1.28) / 5.0, rel=1e-4)
+    loss_gspo.backward()
+    assert pi_lp.grad is not None and torch.isfinite(pi_lp.grad).all()
+
+    # Multi-iteration + mini-batch GSPO/DAPO GRPO smoke run (with kl_beta=0.0 and enable_thinking=True)
+    tok, _, base_ckpt, init_sd = _make_tiny_base(tmp_path)
+    out_dir = tmp_path / "grpo_none"
+    cfg = GRPOConfig(
+        init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+        env=EnvConfig(backend="none", max_turns=2, timeout_s=2.0),
+        optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+        checkpoint=CheckpointConfig(dir=str(out_dir), save_interval=1),
+        max_steps=1, num_generations=2, num_iterations=2, mini_batch_size=1,
+        max_new_tokens=16, batch_size=1, clip_eps_low=0.2, clip_eps_high=0.28,
+        importance_sampling="gspo", kl_beta=0.0, reward_type="auto", enable_thinking=True,
+    )
+    res = train_grpo(cfg, dataset=[{"prompt": "What is 2 + 2?", "answer": "4"}], tokenizer=tok)
+    assert res["step"] == 1 and math.isfinite(res["metrics"]["loss"]) and "clip_frac" in res["metrics"]
+    assert (out_dir / "latest" / "model.pt").exists()
+    assert _params_changed(out_dir / "latest", init_sd)
+
+
+def test_openenv_harbor_nemo_gym_verifiers_and_auto_dispatch(tmp_path: Path, monkeypatch) -> None:
+    tok, _, base_ckpt, _ = _make_tiny_base(tmp_path)
+
+    # 1. OpenEnv local HTTP mock server + e2e GRPO + long-prompt alignment regression
+    oe_counts = {"reset": 0, "step": 0, "state": 0}
+
+    class _OpenEnvHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode() or "{}")
+            if self.path == "/reset":
+                oe_counts["reset"] += 1
+                _send_json(self, 200, {"episode_id": f"ep_{oe_counts['reset']}", "observation": {"text": "Ready."}, "reward": 0.0, "done": False, "tools": [{"type": "function", "function": {"name": "echo"}}]})
+            elif self.path == "/step":
+                oe_counts["step"] += 1
+                act = body.get("action", {})
+                if act.get("type") == "call_tool" and act.get("name") == "echo":
+                    msg = str(act.get("arguments", {}).get("msg", ""))
+                    _send_json(self, 200, {"episode_id": body.get("episode_id"), "observation": {"text": f"echo:{msg}"}, "reward": 1.0 if msg == "42" else 0.1, "done": msg == "42"})
+                else:
+                    _send_json(self, 200, {"episode_id": body.get("episode_id"), "observation": {"text": "ok"}, "reward": 0.0, "done": True})
+            else:
+                _send_json(self, 404, {})
+
+        def do_GET(self):
+            if self.path.startswith("/state"):
+                oe_counts["state"] += 1
+                _send_json(self, 200, {"status": "ok"})
+            else:
+                _send_json(self, 404, {})
+
+    oe_srv, oe_url = _start_http_server(_OpenEnvHandler)
+    try:
+        with OpenEnvClient(base_url=oe_url, timeout_s=5.0) as client:
+            assert "Ready" in client.reset({"prompt": "Echo 42"}).observation and '"echo"' in client.system_prompt()
+            s1 = client.step('<tool_call>{"name": "echo", "arguments": {"msg": "hi"}}</tool_call>')
+            assert not s1.done and s1.reward == pytest.approx(0.1) and "echo:hi" in s1.observation
+            s2 = client.step('<tool_call>{"name": "echo", "arguments": {"msg": "42"}}</tool_call>')
+            assert s2.done and client.verify("", None) == pytest.approx(1.1) and client.state()["status"] == "ok"
+
+        oe_cfg = GRPOConfig(
+            init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+            env=EnvConfig(backend="auto", env_id=oe_url, max_turns=2, timeout_s=5.0),
+            optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+            checkpoint=CheckpointConfig(dir=str(tmp_path / "grpo_oe"), save_interval=1),
+            max_steps=1, num_generations=2, max_new_tokens=16, batch_size=1,
+        )
+        oe_cfg.data.dataset_name = ""
+        res_oe = train_grpo(oe_cfg, dataset=None, tokenizer=tok)
+        assert res_oe["step"] == 1 and math.isfinite(res_oe["metrics"]["loss"]) and oe_counts["step"] >= 2
+
+        m_tiny, m_cfg = load_base_model(base_ckpt, DEVICE)
+        with OpenEnvClient(base_url=oe_url, timeout_s=5.0) as oe_env:
+            f_ids, masks, _, _, _ = generate_env_rollouts(
+                m_tiny, tok, [[tok.bos_id] + [10] * (m_cfg.max_seq_len + 20)], oe_env, max_new_tokens=32, max_turns=2, device=DEVICE
+            )
+        assert len(f_ids[0]) <= m_cfg.max_seq_len and sum(masks[0]) >= 16
+    finally:
+        oe_srv.shutdown()
+        oe_srv.server_close()
+
+    # 2. HarborEnv direct check + auto-task GRPO
+    task_dir = _create_harbor_task(tmp_path / "harbor_tasks")
+    with HarborEnv(env_id=str(task_dir), timeout_s=5.0, use_docker=False) as h_env:
+        tasks = h_env.load_tasks()
+        assert len(tasks) == 1 and tasks[0]["task_type"] == "harbor"
+        h_env.reset(tasks[0])
+        assert "escapes workspace" in h_env.step('<tool_call>{"name": "write_file", "arguments": {"path": "../bad.txt", "content": "x"}}</tool_call>').observation
+        assert h_env.verify("", tasks[0]) == pytest.approx(0.0)
+        assert "hello-harbor" in h_env.step('<tool_call>{"name": "bash", "arguments": {"command": "cat input.txt"}}</tool_call>').observation
+        h_env.step('<tool_call>{"name": "write_file", "arguments": {"path": "answer.txt", "content": "HELLO-HARBOR\\n"}}</tool_call>')
+        assert h_env.verify("", tasks[0]) == pytest.approx(1.0)
+
+    h_cfg = GRPOConfig(
+        init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+        env=EnvConfig(backend="harbor", env_id=str(task_dir), max_turns=2, timeout_s=5.0),
+        optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+        checkpoint=CheckpointConfig(dir=str(tmp_path / "grpo_harbor"), save_interval=1),
+        max_steps=1, num_generations=2, max_new_tokens=16, batch_size=1,
+    )
+    assert math.isfinite(train_grpo(h_cfg, dataset=None, tokenizer=tok)["metrics"]["loss"])
+
+    # 3. NeMoGymEnv local HTTP mock server + e2e GRPO
+    ng_counts = {"seed": 0, "lookup": 0, "fallback": 0, "verify": 0}
+
+    class _NeMoHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode() or "{}")
+            if self.path == "/seed_session":
+                ng_counts["seed"] += 1
+                _send_json(self, 200, {"resources_session_id": "s1", "observation": "Seeded.", "tools": [{"type": "function", "function": {"name": "lookup"}}]})
+            elif self.path == "/lookup":
+                ng_counts["lookup"] += 1
+                _send_json(self, 200, {"observation": f"val={body.get('key')}:99", "done": False})
+            elif self.path == "/step":
+                ng_counts["fallback"] += 1
+                _send_json(self, 200, {"observation": f"fb:{body.get('tool_name')}", "done": False})
+            elif self.path == "/verify":
+                ng_counts["verify"] += 1
+                out_t = str(body.get("response", {}).get("output_text", ""))
+                gold = str(body.get("ground_truth", ""))
+                _send_json(self, 200, {"reward": 1.0 if (gold and gold in out_t) else 0.0})
+            else:
+                _send_json(self, 404, {})
+
+    ng_srv, ng_url = _start_http_server(_NeMoHandler)
+    try:
+        with NeMoGymEnv(base_url=ng_url, tools=("lookup",), timeout_s=5.0) as ng:
+            ex = {"prompt": "Find alpha.", "answer": "99", "task_id": "t1"}
+            assert "Seeded" in ng.reset(ex).observation
+            assert "val=alpha:99" in ng.step('<tool_call>{"name": "lookup", "arguments": {"key": "alpha"}}</tool_call>').observation
+            assert "fb:other" in ng.step('<tool_call>{"name": "other", "arguments": {"x": 1}}</tool_call>').observation
+            assert ng.verify("99", ex) == pytest.approx(1.0) and ng.verify("0", ex) == pytest.approx(0.0)
+
+        ng_cfg = GRPOConfig(
+            init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+            env=EnvConfig(backend="nemo_gym", base_url=ng_url, tools=["lookup"], max_turns=2, timeout_s=5.0),
+            optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+            checkpoint=CheckpointConfig(dir=str(tmp_path / "grpo_ng"), save_interval=1),
+            max_steps=1, num_generations=2, max_new_tokens=16, batch_size=1,
+        )
+        assert math.isfinite(train_grpo(ng_cfg, dataset=[{"prompt": "Find alpha.", "answer": "99"}], tokenizer=tok)["metrics"]["loss"])
+        assert ng_counts["lookup"] == 1 and ng_counts["fallback"] == 1 and ng_counts["verify"] >= 4
+    finally:
+        ng_srv.shutdown()
+        ng_srv.server_close()
+
+    # 4. VerifiersEnv (local Python module with async env_response + Rubric) + e2e GRPO
+    vf_mod_path = tmp_path / "demo_vf_env.py"
+    vf_mod_path.write_text(
+        "import json\n"
+        "class _Rubric:\n"
+        "    async def score_rollout(self, prompt, completion, answer, state, info):\n"
+        "        text = ' '.join(str(m.get('content', '')) for m in completion)\n"
+        "        return 1.0 if (answer and answer in text) else 0.0\n"
+        "class _DemoVF:\n"
+        "    system_prompt = 'Use tools when needed.'\n"
+        "    oai_tools = [{'type': 'function', 'function': {'name': 'double'}}]\n"
+        "    rubric = _Rubric()\n"
+        "    def get_dataset(self, n=None):\n"
+        "        rows = [{'prompt': 'Double 21.', 'answer': '42', 'id': 'v1'}]\n"
+        "        return rows[:n] if n is not None else rows\n"
+        "    async def env_response(self, messages, state):\n"
+        "        last = messages[-1]\n"
+        "        tcs = last.get('tool_calls') or []\n"
+        "        if not tcs:\n"
+        "            return [], state\n"
+        "        args = json.loads(tcs[0]['function']['arguments'])\n"
+        "        return [{'role': 'tool', 'content': str(int(args.get('x', 0)) * 2)}], state\n"
+        "    def is_completed(self, messages, state):\n"
+        "        return bool(messages) and messages[-1].get('role') == 'assistant' and not messages[-1].get('tool_calls')\n"
+        "def load_environment(**kwargs):\n"
+        "    return _DemoVF()\n",
+        encoding="utf-8",
+    )
+    with VerifiersEnv(env_id=str(vf_mod_path), timeout_s=5.0) as vf:
+        assert '"double"' in vf.system_prompt()
+        tasks = vf.load_tasks()
+        assert len(tasks) == 1 and tasks[0]["task_type"] == "verifiers"
+        vf.reset(tasks[0])
+        s1 = vf.step('<tool_call>{"name": "double", "arguments": {"x": 21}}</tool_call>')
+        assert not s1.done and "42" in s1.observation and "<tool_response>" in s1.observation
+        s2 = vf.step("The answer is 42.")
+        assert s2.done and vf.verify("The answer is 42.", tasks[0]) == pytest.approx(1.0)
+
+    vf_cfg = GRPOConfig(
+        init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+        env=EnvConfig(backend="verifiers", env_id=str(vf_mod_path), max_turns=2, timeout_s=5.0),
+        optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+        checkpoint=CheckpointConfig(dir=str(tmp_path / "grpo_vf"), save_interval=1),
+        max_steps=1, num_generations=2, max_new_tokens=16, batch_size=1,
+    )
+    assert math.isfinite(train_grpo(vf_cfg, dataset=None, tokenizer=tok)["metrics"]["loss"])
+
+    # 5. AutoRLEnv / build_env / resolve_hf_space_url (all 4 backends, 100% mocked)
+    assert resolve_hf_space_url("openenv/coding_env") == "https://openenv-coding-env.hf.space"
+    with pytest.raises(ValueError):
+        resolve_hf_space_url("invalid_no_slash")
+    assert build_env(None) is None and build_env(EnvConfig(backend="none")) is None
+    assert isinstance(AutoRLEnv(EnvConfig(backend="auto", env_id=str(vf_mod_path))), VerifiersEnv)
+    assert isinstance(AutoRLEnv(EnvConfig(backend="auto", env_id=str(task_dir))), HarborEnv)
+
+    import huggingface_hub
+
+    class _FakeHfApi:
+        def __init__(self, token=None): pass
+        def space_info(self, repo_id):
+            if repo_id == "openenv/demo":
+                return SimpleNamespace(host="https://openenv-demo.hf.space")
+            raise RuntimeError("not space")
+        def dataset_info(self, repo_id, files_metadata=False):
+            if repo_id == "org/nemo-gym-demo":
+                return SimpleNamespace(tags=["nemo-gym"], siblings=[])
+            if repo_id == "org/verifiers-demo":
+                return SimpleNamespace(tags=["verifiers"], siblings=[])
+            return SimpleNamespace(tags=["harbor"], siblings=[SimpleNamespace(rfilename="t1/instruction.md")])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, repo_type="dataset": str(task_dir))
+
+    with build_env(EnvConfig(backend="auto", env_id="openenv/demo")) as sp:
+        assert isinstance(sp, OpenEnvClient) and sp.base_url == "https://openenv-demo.hf.space"
+    with build_env(EnvConfig(backend="auto", env_id="org/nemo-gym-demo", base_url="http://127.0.0.1:11000")) as ng_h:
+        assert isinstance(ng_h, NeMoGymEnv)
+    assert isinstance(build_env(EnvConfig(backend="auto", env_id="org/harbor-demo")), HarborEnv)
+    assert isinstance(build_env(EnvConfig(backend="auto", env_id="org/verifiers-demo")), VerifiersEnv)
+    with pytest.raises(ValueError):
+        build_env(EnvConfig(backend="local"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_env(EnvConfig(backend="unknown"))  # type: ignore[arg-type]
+
+
