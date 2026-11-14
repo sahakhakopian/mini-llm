@@ -201,10 +201,14 @@ class GRPOConfig:
     checkpoint: CheckpointConfig = field(default_factory=lambda: CheckpointConfig(dir="checkpoints/grpo"))
     max_steps: int = 200
     num_generations: int = 4
+    num_iterations: int = 2
+    mini_batch_size: int = 0
     max_new_tokens: int = 256
     temperature: float = 0.8
     top_p: float = 0.95
-    clip_eps: float = 0.2
+    clip_eps_low: float = 0.2
+    clip_eps_high: float = 0.28
+    importance_sampling: Literal["gspo", "token"] = "gspo"
     kl_beta: float = 0.0
     batch_size: int = 4
     reward_type: str = "auto"

@@ -573,7 +573,7 @@ def train_grpo(
 
             n_rollouts = len(seqs)
             mb_size = cfg.mini_batch_size if 0 < cfg.mini_batch_size < n_rollouts else n_rollouts
-            n_iters = 1
+            n_iters = max(1, cfg.num_iterations)
 
             model.train()
             loss_sum, kl_sum, clip_sum, grad_norm, updates = 0.0, 0.0, 0.0, 0.0, 0
