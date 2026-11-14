@@ -1,0 +1,76 @@
+init_from: checkpoints/dpo/latest
+tokenizer_path: checkpoints/tokenizer.json
+
+teachers:
+  - domain: math
+    model: checkpoints/grpo_math/latest
+    dataset_name: org/math-rlvr
+    split: train
+    max_docs: 10000
+    weight: 1.0
+    env:
+      backend: none
+
+  - domain: code
+    model: checkpoints/grpo_code/latest
+    dataset_name: ""
+    split: train
+    max_docs: 10000
+    weight: 1.0
+    env:
+      backend: verifiers
+      env_id: org/code-env
+      max_turns: 4
+      timeout_s: 30.0
+
+  - domain: agent
+    model: checkpoints/grpo_agent/latest
+    dataset_name: ""
+    split: train
+    max_docs: 100
+    weight: 1.0
+    env:
+      backend: harbor
+      env_id: org/agent-tasks
+      max_turns: 6
+      timeout_s: 30.0
+      use_docker: false
+
+data:
+  dataset_name: org/math-rlvr # Fallback dataset when teachers list is empty
+  split: train
+  text_field: problem
+  streaming: true
+  cache_dir: data/cache/opd
+  max_docs: 10000
+  max_tokens_per_batch: 16384
+  max_seq_len: 2048
+
+optim:
+  muon_lr: 0.002
+  adamw_lr: 5.0e-5
+  weight_decay: 0.01
+  decay_style: cosine
+  wsd_warmup_ratio: 0.1
+  wsd_decay_ratio: 0.2
+
+log:
+  backend: console
+  project: mini-llm
+  run_name: opd
+  log_interval: 10
+
+checkpoint:
+  dir: checkpoints/opd
+  save_interval: 200
+  keep_last_n: 3
+
+max_steps: 1000
+max_new_tokens: 1024
+temperature: 0.8
+top_p: 0.95
+kl_coef: 1.0
+batch_size: 8
+enable_thinking: true
+offload_teachers_to_cpu: false # Keep teacher weights in RAM between scoring passes to save VRAM
+seed: 42

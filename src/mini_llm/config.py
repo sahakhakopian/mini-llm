@@ -216,6 +216,38 @@ class GRPOConfig:
     seed: int = 42
 
 
+@dataclass
+class TeacherDomainConfig:
+    domain: str = "general"
+    model: str = "checkpoints/teacher/latest"
+    dataset_name: str = ""
+    dataset_config: str | list[str] | None = None
+    split: str | list[str] = "train"
+    max_docs: int | None = 5000
+    weight: float = 1.0
+    env: EnvConfig = field(default_factory=EnvConfig)
+
+
+@dataclass
+class OPDConfig:
+    init_from: str = "checkpoints/dpo/latest"
+    tokenizer_path: str = "checkpoints/tokenizer.json"
+    teachers: list[TeacherDomainConfig] = field(default_factory=list)
+    data: DataConfig = field(default_factory=DataConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    log: LogConfig = field(default_factory=LogConfig)
+    checkpoint: CheckpointConfig = field(default_factory=lambda: CheckpointConfig(dir="checkpoints/opd"))
+    max_steps: int = 200
+    max_new_tokens: int = 256
+    temperature: float = 0.8
+    top_p: float = 0.95
+    kl_coef: float = 1.0
+    batch_size: int = 4
+    enable_thinking: bool = True
+    offload_teachers_to_cpu: bool = False
+    seed: int = 42
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}

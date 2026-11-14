@@ -10,6 +10,7 @@ _COMMANDS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("sft", "configs/sft.yaml", "Run supervised fine-tuning", "SFTConfig", "mini_llm.sft", "train_sft"),
     ("dpo", "configs/dpo.yaml", "Run Direct Preference Optimization", "DPOConfig", "mini_llm.dpo", "train_dpo"),
     ("grpo", "configs/grpo.yaml", "Run Group Relative Policy Optimization", "GRPOConfig", "mini_llm.grpo", "train_grpo"),
+    ("opd", "configs/opd.yaml", "Run On-Policy Distillation", "OPDConfig", "mini_llm.opd", "train_opd"),
 )
 
 
