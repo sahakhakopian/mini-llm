@@ -513,7 +513,7 @@ def train_grpo(
         use_cuda = device.type == "cuda"
         model, model_cfg = load_base_model(cfg.init_from, device)
         ref_model: Transformer | None = None
-        if True:
+        if cfg.kl_beta > 0.0:
             ref_model = copy.deepcopy(model).to(device=device, dtype=torch.bfloat16 if use_cuda else torch.float32).eval()
             ref_model.requires_grad_(False)
 
