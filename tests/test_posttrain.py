@@ -421,3 +421,55 @@ def test_openenv_harbor_nemo_gym_verifiers_and_auto_dispatch(tmp_path: Path, mon
         build_env(EnvConfig(backend="unknown"))  # type: ignore[arg-type]
 
 
+def test_mopd_multi_teacher_programmatic_and_config_driven(tmp_path: Path) -> None:
+    tok, model_cfg, base_ckpt, init_sd = _make_tiny_base(tmp_path)
+    task_dir = _create_harbor_task(tmp_path / "mopd_harbor")
+
+    specialists: dict[str, Path] = {}
+    for name, delta in (("math", 0.02), ("code", -0.02), ("agent", 0.03)):
+        tm = Transformer(model_cfg).to(DEVICE)
+        with torch.no_grad():
+            for p in tm.parameters():
+                p.add_(delta)
+        tdir = tmp_path / f"teacher_{name}"
+        save_checkpoint(tdir, tm, None, None, step=1, config=PretrainConfig(model=model_cfg))
+        specialists[name] = tdir / "latest"
+
+    # 1. Programmatic domain_teachers across VerifiersEnv + single-turn + HarborEnv
+    vf_stub = SimpleNamespace(
+        system_prompt="",
+        get_dataset=lambda: [{"prompt": "What is 3 + 5?", "answer": "8"}],
+        rubric=SimpleNamespace(reward_funcs=[lambda completion, answer: 1.0 if answer in str(completion) else 0.0]),
+    )
+    out_dir = tmp_path / "mopd_ckpt"
+    cfg = OPDConfig(
+        init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+        optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+        checkpoint=CheckpointConfig(dir=str(out_dir), save_interval=1),
+        max_steps=1, max_new_tokens=16, batch_size=3, kl_coef=1.0, enable_thinking=True, offload_teachers_to_cpu=True,
+    )
+    res = train_opd(
+        cfg, tokenizer=tok,
+        domain_teachers=[
+            {"domain": "math", "model": str(specialists["math"]), "env": EnvConfig(backend="verifiers", extra={"env": vf_stub}, max_turns=2)},
+            {"domain": "code", "model": str(specialists["code"]), "prompts": ["Write add(a, b)."], "env": None},
+            {"domain": "agent", "model": str(specialists["agent"]), "env": EnvConfig(backend="harbor", env_id=str(task_dir), max_turns=2)},
+        ],
+    )
+    assert res["step"] == 1 and math.isfinite(res["metrics"]["loss"]) and math.isfinite(res["metrics"]["rev_kl"])
+    assert any(k.startswith("rev_kl_") for k in res["metrics"]) and _params_changed(out_dir / "latest", init_sd)
+
+    # 2. Config-driven OPDConfig.teachers
+    out_dir2 = tmp_path / "mopd_cfg_ckpt"
+    cfg2 = OPDConfig(
+        init_from=str(base_ckpt), tokenizer_path=str(tmp_path / "tokenizer.json"),
+        teachers=[
+            TeacherDomainConfig(domain="harbor_a", model=str(specialists["agent"]), dataset_name="", max_docs=2, env=EnvConfig(backend="harbor", env_id=str(task_dir), max_turns=2)),
+            TeacherDomainConfig(domain="harbor_b", model=str(specialists["math"]), dataset_name=str(task_dir), max_docs=2, env=EnvConfig(backend="none")),
+        ],
+        optim=_fast_optim(), log=LogConfig(backend="console", log_interval=1),
+        checkpoint=CheckpointConfig(dir=str(out_dir2), save_interval=1),
+        max_steps=1, max_new_tokens=16, batch_size=2, kl_coef=1.0,
+    )
+    res2 = train_opd(cfg2, tokenizer=tok)
+    assert res2["step"] == 1 and math.isfinite(res2["metrics"]["loss"]) and (out_dir2 / "latest" / "model.pt").exists()
