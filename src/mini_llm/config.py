@@ -248,6 +248,20 @@ class OPDConfig:
     seed: int = 42
 
 
+@dataclass
+class ServeConfig:
+    checkpoint_path: str = "checkpoints/sft/latest"
+    tokenizer_path: str = "checkpoints/tokenizer.json"
+    model_name: str = "mini-llm"
+    host: str = "0.0.0.0"
+    port: int = 8000
+    precision: Literal["bf16", "fp8", "fp4"] = "bf16"
+    fp4_group_size: int = 128
+    kv_cache_blocks: int = 512
+    kv_block_size: int = 16
+    use_speculative: bool = True
+
+
 def to_dict(obj: Any) -> Any:
     if is_dataclass(obj) and not isinstance(obj, type):
         return {k: to_dict(v) for k, v in asdict(obj).items()}
