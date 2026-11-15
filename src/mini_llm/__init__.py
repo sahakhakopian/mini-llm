@@ -11,6 +11,7 @@ _COMMANDS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("dpo", "configs/dpo.yaml", "Run Direct Preference Optimization", "DPOConfig", "mini_llm.dpo", "train_dpo"),
     ("grpo", "configs/grpo.yaml", "Run Group Relative Policy Optimization", "GRPOConfig", "mini_llm.grpo", "train_grpo"),
     ("opd", "configs/opd.yaml", "Run On-Policy Distillation", "OPDConfig", "mini_llm.opd", "train_opd"),
+    ("serve", "configs/serve.yaml", "Serve model with FastAPI and Web UI", "ServeConfig", "mini_llm.server", "run_server"),
 )
 
 
