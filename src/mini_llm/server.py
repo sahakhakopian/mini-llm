@@ -398,5 +398,53 @@ def create_app(engine: InferenceEngine, model_name: str = "mini-llm") -> FastAPI
             "stats": {"tokens_per_second": res["tokens_per_second"], "acceptance_rate": res["acceptance_rate"]},
         }
 
+    @app.post("/v1/messages/count_tokens")
+    def anthropic_count_tokens(req: AnthropicCountTokensRequest) -> dict[str, int]:
+        think = isinstance(req.thinking, dict) and req.thinking.get("type") in ("enabled", "adaptive")
+        return {"input_tokens": len(_chat_ids(_anthropic_to_chatml(req.messages, req.system, req.tools), think))}
+
+    @app.post("/v1/messages")
+    def anthropic_messages(req: AnthropicMessagesRequest):
+        think = isinstance(req.thinking, dict) and req.thinking.get("type") in ("enabled", "adaptive")
+        prompt_ids = _chat_ids(_anthropic_to_chatml(req.messages, req.system, req.tools), think)
+        stops, msg_id, resp_model = _stops(req.stop_sequences), _uid("msg_", 16), req.model or model_name
+
+        if req.stream:
+            def _stream() -> Iterator[str]:
+                yield _ev("message_start", message={"id": msg_id, "type": "message", "role": "assistant", "model": resp_model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(prompt_ids), "output_tokens": 0}})
+                blk_idx, open_type, saw_tool, final = -1, None, False, {}
+
+                def _close() -> Iterator[str]:
+                    nonlocal open_type
+                    if open_type is not None:
+                        yield _ev("content_block_stop", index=blk_idx)
+                        open_type = None
+
+                for kind, data in _stream_events(engine, prompt_ids, req.max_tokens, req, _stop_ids(), stops, _StreamTagSplitter(think, bool(req.tools))):
+                    if kind in ("thinking", "text"):
+                        if open_type != kind:
+                            yield from _close()
+                            blk_idx, open_type = blk_idx + 1, kind
+                            yield _ev("content_block_start", index=blk_idx, content_block={"type": kind, kind: ""})
+                        yield _ev("content_block_delta", index=blk_idx, delta={"type": f"{kind}_delta", kind: data})
+                    elif kind == "tool_call":
+                        yield from _close()
+                        blk_idx, saw_tool = blk_idx + 1, True
+                        yield _ev("content_block_start", index=blk_idx, content_block={"type": "tool_use", "id": _uid("toolu_", 14), "name": data["name"], "input": {}})
+                        yield _ev("content_block_delta", index=blk_idx, delta={"type": "input_json_delta", "partial_json": json.dumps(data.get("arguments", {}))})
+                        yield _ev("content_block_stop", index=blk_idx)
+                    else:
+                        final = data
+                yield from _close()
+                yield _ev("message_delta", delta={"stop_reason": _anth_stop(saw_tool, final.get("hit_stop"), final.get("finish_reason")), "stop_sequence": None}, usage={"output_tokens": final.get("completion_tokens", 0)})
+                yield _ev("message_stop")
+            return StreamingResponse(_stream(), media_type="text/event-stream")
+
+        res, text, hit = _gen(prompt_ids, req.max_tokens, req, _stop_ids(), stops)
+        thinking, visible, tcs = _split_output(text, think, bool(req.tools), id_prefix="toolu_")
+        blocks = ([{"type": "thinking", "thinking": thinking}] if thinking else []) + ([{"type": "text", "text": visible}] if (visible or not tcs) else [])
+        blocks.extend({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]} for tc in tcs)
+        return {"id": msg_id, "type": "message", "role": "assistant", "model": resp_model, "content": blocks, "stop_reason": _anth_stop(bool(tcs), hit, res["finish_reason"]), "stop_sequence": None, "usage": {"input_tokens": res["prompt_tokens"], "output_tokens": res["completion_tokens"]}}
+
     
     return app
