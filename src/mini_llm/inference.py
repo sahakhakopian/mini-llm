@@ -164,3 +164,71 @@ class _QuantLinear(nn.Module):
             self.bias = None
 
 
+class FP4Linear(_QuantLinear):
+    def __init__(self, in_features: int, out_features: int, qweight: torch.Tensor, scales: torch.Tensor, group_size: int = 64, bias: torch.Tensor | None = None) -> None:
+        super().__init__(in_features, out_features, qweight, scales, bias)
+        self.group_size = group_size
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear, group_size: int = 64) -> FP4Linear:
+        qw, sc = quantize_fp4(linear.weight.data, group_size=group_size)
+        return cls(linear.in_features, linear.out_features, qw, sc, group_size=group_size, bias=linear.bias.data.clone() if linear.bias is not None else None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = triton_fp4_linear(x, self.qweight, self.scales, self.group_size)
+        return out + self.bias if self.bias is not None else out
+
+
+class FP8Linear(_QuantLinear):
+    @classmethod
+    def from_linear(cls, linear: nn.Linear) -> FP8Linear:
+        qw, sc = quantize_fp8(linear.weight.data)
+        return cls(linear.in_features, linear.out_features, qw, sc, bias=linear.bias.data.clone() if linear.bias is not None else None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = triton_fp8_linear(x, self.qweight, self.scales)
+        return out + self.bias if self.bias is not None else out
+
+
+def _replace_linears(model: nn.Module, predicate: Callable[[nn.Linear], bool], converter: Callable[[nn.Linear], nn.Module]) -> nn.Module:
+    def _walk(module: nn.Module, prefix: str = "") -> None:
+        for name, child in list(module.named_children()):
+            fqn = f"{prefix}.{name}" if prefix else name
+            if any(tok in fqn for tok in _QUANT_SKIP):
+                continue
+            if isinstance(child, nn.Linear) and child.bias is None and predicate(child):
+                setattr(module, name, converter(child))
+            else:
+                _walk(child, fqn)
+
+    _walk(model)
+    return model
+
+
+def quantize_model_fp4(model: nn.Module, group_size: int = 64) -> nn.Module:
+    return _replace_linears(model, lambda m: m.in_features % group_size == 0, lambda m: FP4Linear.from_linear(m, group_size=group_size))
+
+
+def quantize_model_fp8(model: nn.Module) -> nn.Module:
+    return _replace_linears(model, lambda m: min(m.in_features, m.out_features) >= 32, FP8Linear.from_linear)
+
+
+def _logits_to_probs(logits: torch.Tensor, temperature: float, top_p: float = 1.0, top_k: int = 0) -> torch.Tensor:
+    scaled = logits.float() / temperature
+    if 0 < top_k < scaled.shape[-1]:
+        scaled = torch.where(scaled < torch.topk(scaled, top_k).values[-1], float("-inf"), scaled)
+    if 0.0 < top_p < 1.0:
+        s_logits, s_idx = torch.sort(scaled, descending=True)
+        s_probs = torch.softmax(s_logits, dim=-1)
+        remove = (torch.cumsum(s_probs, dim=-1) - s_probs) > top_p
+        remove[0] = False
+        scaled = torch.empty_like(scaled).scatter_(0, s_idx, torch.where(remove, float("-inf"), s_logits))
+    return torch.softmax(scaled, dim=-1)
+
+
+def _sample_from_logits(logits: torch.Tensor, temperature: float, top_p: float = 1.0, top_k: int = 0) -> int:
+    if temperature <= 0.0:
+        return int(logits.argmax(dim=-1).item())
+    return int(torch.multinomial(_logits_to_probs(logits, temperature, top_p, top_k), num_samples=1).item())
+
+
