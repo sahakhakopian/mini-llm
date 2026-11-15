@@ -232,3 +232,245 @@ def _sample_from_logits(logits: torch.Tensor, temperature: float, top_p: float =
     return int(torch.multinomial(_logits_to_probs(logits, temperature, top_p, top_k), num_samples=1).item())
 
 
+class InferenceEngine:
+    def __init__(
+        self,
+        model: Transformer,
+        tokenizer: Any,
+        kv_cache: PagedKVCache | None = None,
+        use_speculative: bool = True,
+        precision: Literal["bf16", "fp8", "fp4"] = "bf16",
+        fp4_group_size: int = 64,
+        kv_cache_blocks: int = 512,
+        kv_block_size: int = 16,
+        device: torch.device | str | None = None,
+    ) -> None:
+        if precision not in ("bf16", "fp8", "fp4"):
+            raise ValueError(f"Unsupported precision {precision!r}; expected one of 'bf16', 'fp8', 'fp4'")
+        self.device = _default_device() if device is None else torch.device(device)
+        self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.tokenizer = tokenizer
+        self.model = model.to(device=self.device, dtype=self.dtype).eval()
+        self.precision = precision
+        if precision == "fp8":
+            quantize_model_fp8(self.model)
+        elif precision == "fp4":
+            quantize_model_fp4(self.model, group_size=fp4_group_size)
+        self.use_speculative = bool(use_speculative and self.model.cfg.mtp_steps > 0)
+
+        cfg = self.model.cfg
+        all_sliding = cfg.sliding_window > 0 and all(
+            _is_sliding_layer(i, cfg.sliding_window_pattern, cfg.sliding_window) for i in range(cfg.n_layers)
+        )
+        self.kv_cache = kv_cache or PagedKVCache(
+            num_layers=cfg.n_layers,
+            num_blocks=kv_cache_blocks,
+            block_size=kv_block_size,
+            n_kv_heads=model.kv_heads,
+            head_dim=cfg.dim // cfg.n_heads,
+            device=self.device,
+            dtype=self.dtype,
+            sliding_window=cfg.sliding_window,
+            all_sliding=all_sliding,
+            loom_d_k=cfg.loom_d_k if cfg.use_loom else 0,
+        )
+        self._seq_counter = itertools.count(1)
+        # Serialize requests sharing this PagedKVCache instance.
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_config(cls, cfg: ServeConfig, device: torch.device | str | None = None) -> InferenceEngine:
+        tokenizer = load_tokenizer(cfg.tokenizer_path)
+        ckpt_dir = _resolve_load_dir(cfg.checkpoint_path)
+        cfg_path = ckpt_dir / "config.yaml"
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+        model = Transformer(from_dict(ModelConfig, raw.get("model", raw) if isinstance(raw, dict) else {}))
+        load_checkpoint(ckpt_dir, model)
+        return cls(
+            model=model,
+            tokenizer=tokenizer,
+            use_speculative=cfg.use_speculative,
+            precision=cfg.precision,
+            fp4_group_size=cfg.fp4_group_size,
+            kv_cache_blocks=cfg.kv_cache_blocks,
+            kv_block_size=cfg.kv_block_size,
+            device=device,
+        )
+
+    def _t(self, vals: Any, dtype: torch.dtype = torch.int64) -> torch.Tensor:
+        return torch.tensor(vals, device=self.device, dtype=dtype)
+
+    def _verify_drafts(self, v_logits: torch.Tensor, drafts: list[int], temperature: float, top_p: float, top_k: int) -> tuple[int, int]:
+        """Lossless speculative verification (greedy exact match or rejection sampling)."""
+        accepted = 0
+        if temperature <= 0.0:
+            for i, d_tok in enumerate(drafts):
+                if (target := int(v_logits[i].argmax(dim=-1).item())) != d_tok:
+                    return accepted, target
+                accepted += 1
+            return accepted, int(v_logits[len(drafts)].argmax(dim=-1).item())
+
+        for i, d_tok in enumerate(drafts):
+            p_i = _logits_to_probs(v_logits[i], temperature, top_p, top_k)
+            if torch.rand((), device=self.device).item() < float(p_i[d_tok].item()):
+                accepted += 1
+            else:
+                # Sample recovery token from residual distribution max(p - q, 0) where draft q is one-hot.
+                p_res = p_i.clone()
+                p_res[d_tok] = 0.0
+                s = float(p_res.sum().item())
+                return accepted, int(torch.multinomial(p_res / s, num_samples=1).item()) if s > 0.0 else d_tok
+        return accepted, _sample_from_logits(v_logits[len(drafts)], temperature, top_p, top_k)
+
+    @torch.inference_mode()
+    def stream_generate(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int = 128,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        stop_ids: set[int] | list[int] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        prompt_ids = prompt_ids or [self.tokenizer.bos_id]
+        stop_set = set(stop_ids) if stop_ids is not None else {self.tokenizer.eos_id}
+        max_seq_len = self.model.cfg.max_seq_len
+        if len(prompt_ids) >= max_seq_len:
+            prompt_ids = prompt_ids[-(max_seq_len - 1) :]
+
+        seq_id = next(self._seq_counter)
+        generated_ids: list[int] = []
+        decoded_so_far, finish_reason = "", "length"
+        total_proposed = total_accepted = 0
+        t0 = time.perf_counter()
+
+        def _emit(tok_id: int) -> dict[str, Any]:
+            nonlocal decoded_so_far
+            generated_ids.append(tok_id)
+            full = self.tokenizer.decode(generated_ids, skip_special_tokens=False)
+            delta, decoded_so_far = full[len(decoded_so_far) :], full
+            return {"token_id": tok_id, "text": delta, "finished": False}
+
+        with self._lock:
+            try:
+                L = len(prompt_ids)
+                slots = self.kv_cache.allocate(seq_id, L)
+                logits, hidden = self.model(
+                    input_ids=self._t(prompt_ids),
+                    position_ids=torch.arange(L, device=self.device, dtype=torch.int64),
+                    cu_seqlens=self._t([0, L], torch.int32),
+                    max_seqlen=L,
+                    return_hidden=True,
+                    kv_cache=self.kv_cache,
+                    slot_mapping=slots,
+                    is_decode=False,
+                    bos_id=self.tokenizer.bos_id,
+                )
+                self.kv_cache.evict_sliding_window(seq_id)
+
+                last_hidden, last_pos, prev_token = hidden[-1:], L - 1, prompt_ids[-1]
+                next_tok = _sample_from_logits(logits[-1], temperature, top_p, top_k)
+                if max_new_tokens > 0:
+                    if next_tok in stop_set:
+                        finish_reason = "stop"
+                    else:
+                        yield _emit(next_tok)
+
+                while finish_reason != "stop" and len(generated_ids) < max_new_tokens and self.kv_cache.context_lens[seq_id] < max_seq_len - 1:
+                    cur_ctx = self.kv_cache.context_lens[seq_id]
+                    if self.use_speculative:
+                        # Draft K tokens via MTP heads, verify all K+1 in one pass, then rewind KV on mismatch.
+                        k_max = min(self.model.cfg.mtp_steps, max_seq_len - cur_ctx - 1, max_new_tokens - len(generated_ids))
+                        if k_max <= 0:
+                            break
+                        draft_toks, _ = self.model.forward_mtp_draft(last_hidden, self._t([next_tok]), self._t([last_pos]))
+                        drafts = draft_toks[0, :k_max].tolist()
+                        total_proposed += len(drafts)
+
+                        verify_list = [next_tok, *drafts]
+                        M = len(verify_list)
+                        slots = self.kv_cache.allocate(seq_id, M)
+                        bt, cl = self.kv_cache.get_block_tables([seq_id])
+                        v_logits, v_hidden = self.model(
+                            input_ids=self._t(verify_list),
+                            position_ids=torch.arange(cur_ctx, cur_ctx + M, device=self.device, dtype=torch.int64),
+                            cu_seqlens=self._t([0, M], torch.int32),
+                            max_seqlen=M,
+                            prev_token_ids=self._t([prev_token, *verify_list[:-1]]),
+                            return_hidden=True,
+                            kv_cache=self.kv_cache,
+                            slot_mapping=slots,
+                            block_tables=bt,
+                            context_lens=cl,
+                            is_decode=False,
+                            bos_id=self.tokenizer.bos_id,
+                        )
+                        accepted, bonus_tok = self._verify_drafts(v_logits, drafts, temperature, top_p, top_k)
+                        total_accepted += accepted
+                        self.kv_cache.truncate(seq_id, cur_ctx + 1 + accepted)
+                        self.kv_cache.evict_sliding_window(seq_id)
+
+                        for tok in (*drafts[:accepted], bonus_tok):
+                            if len(generated_ids) >= max_new_tokens:
+                                break
+                            if tok in stop_set:
+                                finish_reason = "stop"
+                                break
+                            yield _emit(tok)
+
+                        last_hidden, last_pos, prev_token, next_tok = v_hidden[accepted : accepted + 1], cur_ctx + accepted, verify_list[accepted], bonus_tok
+                    else:
+                        slots = self.kv_cache.allocate(seq_id, 1)
+                        bt, cl = self.kv_cache.get_block_tables([seq_id])
+                        d_logits = self.model(
+                            input_ids=self._t([next_tok]),
+                            position_ids=self._t([cur_ctx]),
+                            prev_token_ids=self._t([prev_token]),
+                            kv_cache=self.kv_cache,
+                            slot_mapping=slots,
+                            block_tables=bt,
+                            context_lens=cl,
+                            is_decode=True,
+                            bos_id=self.tokenizer.bos_id,
+                        )
+                        self.kv_cache.evict_sliding_window(seq_id)
+                        prev_token, next_tok = next_tok, _sample_from_logits(d_logits[0], temperature, top_p, top_k)
+                        if next_tok in stop_set:
+                            finish_reason = "stop"
+                            break
+                        yield _emit(next_tok)
+            finally:
+                self.kv_cache.free(seq_id)
+
+        dt = max(time.perf_counter() - t0, 1e-6)
+        yield {
+            "token_id": None, "text": "", "finished": True, "finish_reason": finish_reason,
+            "prompt_tokens": len(prompt_ids), "completion_tokens": len(generated_ids),
+            "tokens_per_second": len(generated_ids) / dt,
+            "acceptance_rate": (total_accepted / total_proposed) if total_proposed > 0 else None,
+            "draft_accepted": total_accepted, "draft_proposed": total_proposed, "generated_ids": generated_ids,
+        }
+
+    def generate(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int = 128,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        stop_ids: set[int] | list[int] | None = None,
+    ) -> dict[str, Any]:
+        chunks, final = [], {}
+        for ev in self.stream_generate(prompt_ids, max_new_tokens, temperature, top_p, top_k, stop_ids):
+            if ev["finished"]:
+                final = ev
+            else:
+                chunks.append(ev["text"])
+        return {
+            "token_ids": final.get("generated_ids", []), "text": "".join(chunks),
+            "finish_reason": final.get("finish_reason", "length"),
+            "prompt_tokens": final.get("prompt_tokens", len(prompt_ids)),
+            "completion_tokens": final.get("completion_tokens", 0),
+            "tokens_per_second": final.get("tokens_per_second", 0.0),
+            "acceptance_rate": final.get("acceptance_rate"),
+        }
