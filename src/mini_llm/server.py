@@ -446,5 +446,98 @@ def create_app(engine: InferenceEngine, model_name: str = "mini-llm") -> FastAPI
         blocks.extend({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]} for tc in tcs)
         return {"id": msg_id, "type": "message", "role": "assistant", "model": resp_model, "content": blocks, "stop_reason": _anth_stop(bool(tcs), hit, res["finish_reason"]), "stop_sequence": None, "usage": {"input_tokens": res["prompt_tokens"], "output_tokens": res["completion_tokens"]}}
 
-    
+    @app.post("/v1/responses")
+    def openai_responses(req: ResponsesRequest):
+        think = isinstance(req.reasoning, dict) and req.reasoning.get("effort") != "none"
+        prompt_ids = _chat_ids(_responses_to_chatml(req.input, req.instructions, req.tools), think)
+        max_new, resp_id, resp_model, ts = req.max_output_tokens or 1024, _uid("resp_", 16), req.model or model_name, int(time.time())
+        _resp_obj = lambda status, out, text=None, pt=0, ct=0: {
+            "id": resp_id, "object": "response", "created_at": ts, "status": status, "model": resp_model, "output": out,
+            **({"output_text": text, "usage": {"input_tokens": pt, "output_tokens": ct, "total_tokens": pt + ct}} if text is not None else {}),
+        }
+
+        if req.stream:
+            def _stream() -> Iterator[str]:
+                base = _resp_obj("in_progress", [])
+                yield _ev("response.created", response=base)
+                yield _ev("response.in_progress", response=base)
+                items, msg_id, msg_open, msg_idx, text_parts, think_parts, final = [], _uid("msg_"), False, -1, [], [], {}
+
+                def _close_msg() -> Iterator[str]:
+                    nonlocal msg_open
+                    if not msg_open:
+                        return
+                    full = "".join(text_parts)
+                    part = {"type": "output_text", "text": full, "annotations": []}
+                    items[msg_idx], msg_open = {"id": msg_id, "type": "message", "status": "completed", "role": "assistant", "content": [part]}, False
+                    yield _ev("response.output_text.done", item_id=msg_id, output_index=msg_idx, content_index=0, text=full)
+                    yield _ev("response.content_part.done", item_id=msg_id, output_index=msg_idx, content_index=0, part=part)
+                    yield _ev("response.output_item.done", output_index=msg_idx, item=items[msg_idx])
+
+                for kind, data in _stream_events(engine, prompt_ids, max_new, req, _stop_ids(), [], _StreamTagSplitter(think, bool(req.tools))):
+                    if kind == "thinking":
+                        think_parts.append(data)
+                    elif kind == "text":
+                        if not msg_open:
+                            msg_open, msg_idx = True, len(items)
+                            items.append({"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []})
+                            yield _ev("response.output_item.added", output_index=msg_idx, item=items[msg_idx])
+                            yield _ev("response.content_part.added", item_id=msg_id, output_index=msg_idx, content_index=0, part={"type": "output_text", "text": "", "annotations": []})
+                        text_parts.append(data)
+                        yield _ev("response.output_text.delta", item_id=msg_id, output_index=msg_idx, content_index=0, delta=data)
+                    elif kind == "tool_call":
+                        yield from _close_msg()
+                        fc_idx, fc_id, args_json = len(items), _uid("fc_"), json.dumps(data.get("arguments", {}))
+                        shell = {"id": fc_id, "type": "function_call", "status": "in_progress", "call_id": _uid("call_"), "name": data["name"], "arguments": ""}
+                        items.append(shell)
+                        yield _ev("response.output_item.added", output_index=fc_idx, item=shell)
+                        yield _ev("response.function_call_arguments.delta", item_id=fc_id, output_index=fc_idx, delta=args_json)
+                        yield _ev("response.function_call_arguments.done", item_id=fc_id, output_index=fc_idx, arguments=args_json)
+                        items[fc_idx] = {**shell, "status": "completed", "arguments": args_json}
+                        yield _ev("response.output_item.done", output_index=fc_idx, item=items[fc_idx])
+                    else:
+                        final = data
+                yield from _close_msg()
+                if think_parts:
+                    # Prepend accumulated reasoning summary to match the Responses output order.
+                    items.insert(0, {"id": _uid("rs_"), "type": "reasoning", "summary": [{"type": "summary_text", "text": "".join(think_parts).strip()}]})
+                yield _ev("response.completed", response=_resp_obj("completed", items, "".join(text_parts), final.get("prompt_tokens", len(prompt_ids)), final.get("completion_tokens", 0)))
+            return StreamingResponse(_stream(), media_type="text/event-stream")
+
+        res, text, _ = _gen(prompt_ids, max_new, req, _stop_ids(), [])
+        thinking, visible, tcs = _split_output(text, think, bool(req.tools))
+        items = ([{"id": _uid("rs_"), "type": "reasoning", "summary": [{"type": "summary_text", "text": thinking}]}] if thinking else []) + ([{"id": _uid("msg_"), "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": visible, "annotations": []}]}] if (visible or not tcs) else [])
+        items.extend({"id": _uid("fc_"), "type": "function_call", "status": "completed", "call_id": tc["id"], "name": tc["name"], "arguments": json.dumps(tc["arguments"])} for tc in tcs)
+        return _resp_obj("completed", items, visible, res["prompt_tokens"], res["completion_tokens"])
+
+    @app.post("/v1/completions")
+    def completions(req: CompletionRequest):
+        prompt_ids, stop_ids, stops = engine.tokenizer.encode(req.prompt, add_bos=True), {engine.tokenizer.eos_id}, _stops(req.stop)
+        req_id, ts, resp_model = _uid("cmpl-"), int(time.time()), req.model or model_name
+
+        if req.stream:
+            def _stream() -> Iterator[str]:
+                finish = "length"
+                for kind, data in _stream_events(engine, prompt_ids, req.max_tokens, req, stop_ids, stops):
+                    if kind == "done":
+                        finish = data.get("finish_reason", "length")
+                    else:
+                        yield _sse({"id": req_id, "object": "text_completion", "created": ts, "model": resp_model, "choices": [{"index": 0, "text": data, "finish_reason": None}]})
+                yield _sse({"id": req_id, "object": "text_completion", "created": ts, "model": resp_model, "choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(_stream(), media_type="text/event-stream")
+
+        res, text, hit = _gen(prompt_ids, req.max_tokens, req, stop_ids, stops)
+        return {
+            "id": req_id, "object": "text_completion", "created": ts, "model": resp_model,
+            "choices": [{"index": 0, "text": text, "finish_reason": "stop" if hit else res["finish_reason"]}],
+            "usage": _usage(res["prompt_tokens"], res["completion_tokens"]),
+            "stats": {"tokens_per_second": res["tokens_per_second"], "acceptance_rate": res["acceptance_rate"]},
+        }
+
     return app
+
+
+def run_server(cfg: ServeConfig) -> None:
+    engine = InferenceEngine.from_config(cfg)
+    uvicorn.run(create_app(engine, model_name=cfg.model_name), host=cfg.host, port=cfg.port)
