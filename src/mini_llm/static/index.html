@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>__MODEL_NAME__</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body data-model="__MODEL_NAME__">
+  <div class="app" id="app">
+    <div class="sidebar-scrim" id="sidebarScrim" aria-hidden="true"></div>
+
+    <aside class="sidebar hidden" id="sidebar" aria-label="Chat history">
+      <div class="sidebar-top">
+        <button type="button" class="brand" id="sidebarBrand" title="New chat">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><circle cx="3.7" cy="6" r="1.5" fill="#fff"/><circle cx="8.3" cy="6" r="1.5" fill="#fff"/></svg>
+          </span>
+          <span class="brand-name">__MODEL_NAME__</span>
+        </button>
+        <button type="button" class="icon-btn" id="searchToggleBtn" title="Search chats" aria-label="Search chats">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        </button>
+      </div>
+
+      <button type="button" class="new-chat-btn" id="newChatBtn">
+        <span class="new-chat-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          New chat
+        </span>
+        <span class="kbd">⌘K</span>
+      </button>
+
+      <div class="search-wrap" id="searchWrap">
+        <input class="search-input" id="searchInput" type="search" placeholder="Filter conversations..." autocomplete="off" />
+      </div>
+
+      <div class="history-list" id="historyList"></div>
+    </aside>
+
+    <main class="main">
+      <div class="ambient-glow" aria-hidden="true"></div>
+
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn sidebar-toggle" id="sidebarToggleBtn" title="Toggle sidebar (⌘B)" aria-label="Toggle sidebar" aria-expanded="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5v14"/><path class="toggle-chevron" d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <button type="button" class="brand topbar-brand" id="topbarBrand" title="New chat">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><circle cx="3.7" cy="6" r="1.5" fill="#fff"/><circle cx="8.3" cy="6" r="1.5" fill="#fff"/></svg>
+            </span>
+            <span class="brand-name">__MODEL_NAME__</span>
+          </button>
+        </div>
+        <div class="topbar-right"></div>
+      </header>
+
+      <section class="landing" id="landing">
+        <h1 class="hero-title">What can I help with?</h1>
+        <div class="landing-col">
+          <div id="landingComposerSlot"></div>
+          <div class="examples-wrap">
+            <div class="examples-label">Examples of queries:</div>
+            <div class="examples-list" id="examplesList"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="chat-scroll" id="chatScroll">
+        <div class="chat-col" id="chatCol"></div>
+      </section>
+
+      <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" title="Scroll to bottom" aria-label="Scroll to bottom">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+      </button>
+
+      <div class="chat-composer-dock">
+        <div class="dock-inner">
+          <div id="chatComposerSlot"></div>
+          <div class="dock-caption">AI-generated, for reference only</div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div id="composerMount" hidden>
+    <div class="composer-card" id="composerCard">
+      <div class="popover" id="paramsPopover" role="dialog" aria-label="Sampling settings">
+        <div class="pop-row">
+          <div class="pop-head"><span>Temperature</span><span id="tempVal">0.70</span></div>
+          <input id="tempInput" type="range" min="0" max="1.5" step="0.05" value="0.7" />
+        </div>
+        <div class="pop-row">
+          <div class="pop-head"><span>Top-P</span><span id="toppVal">0.95</span></div>
+          <input id="toppInput" type="range" min="0.1" max="1.0" step="0.05" value="0.95" />
+        </div>
+        <div class="pop-row">
+          <div class="pop-head"><span>Max tokens</span></div>
+          <input id="maxTokInput" type="number" min="1" max="8192" value="512" />
+        </div>
+      </div>
+
+      <textarea id="promptInput" class="composer-textarea" rows="2" placeholder="Ask AI anything"></textarea>
+      <div class="composer-toolbar">
+        <div class="toolbar-left">
+          <button type="button" class="model-pill" id="modelPillBtn" title="Sampling settings" aria-expanded="false">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>
+            <span id="modelPillText">__MODEL_NAME__</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button type="button" class="circle-toggle active" id="thinkToggleBtn" title="Toggle thinking (<think>)" aria-pressed="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2Z"/><path d="M9 21h6"/></svg>
+          </button>
+        </div>
+        <div class="toolbar-right">
+          <button type="button" class="send-btn" id="sendBtn" title="Send" aria-label="Send message" disabled>
+            <svg id="sendIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
