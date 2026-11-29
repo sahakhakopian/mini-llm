@@ -161,7 +161,7 @@
     appEl.classList.toggle("has-chats", state.chats.length > 0);
     const targetSlot = inChat ? chatSlot : landingSlot;
     if (composerCard.parentElement !== targetSlot) targetSlot.appendChild(composerCard);
-    setSidebarOpen(inChat && state.sidebarOpen, false);
+    setSidebarOpen(state.sidebarOpen, false);
     renderHistory();
     renderMessages();
     updateScrollButton();
@@ -527,7 +527,7 @@
     await streamAssistantReply(chat, assistantMsg);
   }
 
-  async function _unused_regen() {
+  async function regenerateLast() {
     if (state.streaming) return;
     const chat = activeChat();
     if (!chat || chat.messages.length < 2) return;
