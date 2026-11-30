@@ -335,3 +335,45 @@ def test_static_cuda_graph_pretrain_parity():
         torch.testing.assert_close(m_graph.layers[0].attn.o_proj.weight.grad, m_eager.layers[0].attn.o_proj.weight.grad, rtol=2e-2, atol=2e-2)
 
 
+def test_parallel_helpers_and_all_yaml_configs():
+    root = Path(__file__).resolve().parents[1] / "configs"
+    tok_c = load_config(TokenizerConfig, root / "tokenizer.yaml")
+    pre = load_config(PretrainConfig, root / "pretrain.yaml", overrides=["max_steps=10", "model.dim=256"])
+    sft = load_config(SFTConfig, root / "sft.yaml")
+    dpo = load_config(DPOConfig, root / "dpo.yaml")
+    grpo = load_config(GRPOConfig, root / "grpo.yaml")
+    opd = load_config(OPDConfig, root / "opd.yaml")
+    srv = load_config(ServeConfig, root / "serve.yaml")
+
+    assert tok_c.vocab_size == 32768
+    assert pre.max_steps == 10 and pre.model.dim == 256 and pre.model.use_moe is True
+    assert sft.enable_thinking is True and dpo.beta == 0.1
+    assert grpo.env.backend == "none"
+    assert len(opd.teachers) == 3 and {t.env.backend for t in opd.teachers} == {"none", "verifiers", "harbor"}
+    assert srv.precision == "bf16" and srv.use_speculative is True
+
+    # Config dict roundtrip
+    assert from_dict(EnvConfig, to_dict(grpo.env)) == grpo.env
+    opd_rt = from_dict(OPDConfig, to_dict(opd))
+    assert len(opd_rt.teachers) == len(opd.teachers) and opd_rt.teachers[0].env == opd.teachers[0].env
+
+    # Parallel helpers (single-process state, CP batch sharding, PP layer slicing, EP/CP hooks)
+    pstate = build_parallel_state(ParallelConfig())
+    assert (pstate.dp_size, pstate.tp_size, pstate.ep_size, pstate.cp_size, pstate.pp_size) == (1, 1, 1, 1, 1)
+
+    batch = {
+        "input_ids": torch.arange(16), "labels": torch.arange(16),
+        "position_ids": torch.arange(16), "prev_token_ids": torch.arange(16),
+        "cu_seqlens": torch.tensor([0, 16], dtype=torch.int32), "max_seqlen": 16,
+    }
+    assert shard_batch_for_cp(batch, 0, 2)["input_ids"].tolist() == list(range(8))
+    assert shard_batch_for_cp(batch, 1, 2)["input_ids"].tolist() == list(range(8, 16))
+
+    moe_m = Transformer(_tiny_cfg(n_layers=4, use_loom=False, use_moe=True, num_experts=4, moe_ffn_dim=64))
+    apply_expert_parallel(moe_m, ep_group=object(), ep_rank=1, ep_size=2)
+    assert len(moe_m.layers[0].ffn.experts) == 2 and (moe_m.layers[0].ffn.expert_start, moe_m.layers[0].ffn.expert_end) == (2, 4)
+    apply_context_parallel(moe_m, cp_group="fake_cp")
+    assert moe_m.layers[0].attn.cp_group == "fake_cp"
+
+    s, e = slice_layers_for_pp(moe_m, pp_rank=1, pp_size=2)
+    assert (s, e) == (2, 4) and len(moe_m.layers) == 2
