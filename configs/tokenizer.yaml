@@ -1,7 +1,7 @@
 dataset_name: org/pretrain-dataset
-dataset_config: null
+dataset_config: null          # Hub subset name, list of configs, "all", or null
 split: train
 text_field: text
-max_docs: 50000
-vocab_size: 32768
+max_docs: 50000               # Number of documents sampled to train BPE merges
+vocab_size: 32768             # Total vocabulary size including special ChatML tokens
 save_path: checkpoints/tokenizer.json

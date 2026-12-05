@@ -3,7 +3,7 @@ tokenizer_path: checkpoints/tokenizer.json
 
 data:
   dataset_name: org/sft-dataset
-  dataset_config: null
+  dataset_config: null        # Hub subset name, list, "all", or null
   split: train
   text_field: messages
   streaming: true
@@ -13,15 +13,15 @@ data:
   max_seq_len: 2048
 
 optim:
-  muon_lr: 0.002
-  adamw_lr: 2.0e-4
+  muon_lr: 0.002              # NorMuon LR for 2D hidden weights
+  adamw_lr: 2.0e-4            # AdamW LR for embeddings, norms, gates, and routers
   weight_decay: 0.01
-  decay_style: cosine
-  wsd_warmup_ratio: 0.05
-  wsd_decay_ratio: 0.25
+  decay_style: cosine         # WSD decay curve: 1-sqrt | cosine
+  wsd_warmup_ratio: 0.05      # Warmup fraction of max_steps
+  wsd_decay_ratio: 0.25       # Final decay fraction of max_steps
 
 log:
-  backend: console
+  backend: console            # console | wandb
   project: mini-llm
   run_name: sft
   log_interval: 10
@@ -33,6 +33,6 @@ checkpoint:
 
 max_steps: 4000
 grad_accum_steps: 4
-use_fp8: false
-enable_thinking: true
+use_fp8: false                # Delayed-scaling FP8 linear layers (CUDA)
+enable_thinking: true         # Format assistant reasoning inside <think>...</think>
 seed: 42

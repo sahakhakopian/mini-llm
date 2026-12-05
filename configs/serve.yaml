@@ -3,8 +3,8 @@ tokenizer_path: checkpoints/tokenizer.json
 model_name: mini-llm
 host: 0.0.0.0
 port: 8000
-precision: bf16
-fp4_group_size: 128
-kv_cache_blocks: 1024
-kv_block_size: 16
-use_speculative: true
+precision: bf16               # Inference weight precision: bf16 | fp8 | fp4
+fp4_group_size: 128           # Quantization group size when precision is fp4
+kv_cache_blocks: 1024         # Total paged KV cache blocks allocated
+kv_block_size: 16             # Tokens stored per KV cache block
+use_speculative: true         # Lossless MTP speculative decoding when mtp_steps > 0

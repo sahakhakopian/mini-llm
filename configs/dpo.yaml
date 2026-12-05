@@ -13,15 +13,15 @@ data:
   max_seq_len: 2048
 
 optim:
-  muon_lr: 0.001
-  adamw_lr: 5.0e-5
+  muon_lr: 0.001              # NorMuon LR for 2D hidden weights
+  adamw_lr: 5.0e-5            # AdamW LR for embeddings, norms, gates, and routers
   weight_decay: 0.01
-  decay_style: cosine
-  wsd_warmup_ratio: 0.1
-  wsd_decay_ratio: 0.2
+  decay_style: cosine         # WSD decay curve: 1-sqrt | cosine
+  wsd_warmup_ratio: 0.1       # Warmup fraction of max_steps
+  wsd_decay_ratio: 0.2        # Final decay fraction of max_steps
 
 log:
-  backend: console
+  backend: console            # console | wandb
   project: mini-llm
   run_name: dpo
   log_interval: 10
@@ -33,9 +33,9 @@ checkpoint:
 
 max_steps: 2000
 grad_accum_steps: 8
-beta: 0.1
-label_smoothing: 0.0
-max_length: 2048
-max_prompt_length: 1024
-batch_size: 8
+beta: 0.1                     # KL penalty strength against the frozen reference policy
+label_smoothing: 0.0          # cDPO label smoothing in [0, 0.5) for noisy preference pairs
+max_length: 2048              # Max combined prompt + response tokens
+max_prompt_length: 1024       # Max prompt tokens before truncation
+batch_size: 8                 # Preference pairs per micro-batch
 seed: 42

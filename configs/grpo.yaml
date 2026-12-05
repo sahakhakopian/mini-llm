@@ -13,13 +13,14 @@ data:
   max_seq_len: 2048
 
 env:
+  # Backends: none | openenv | harbor | nemo_gym | verifiers | auto
   backend: none
-  env_id: null
-  base_url: null
-  tools: []
-  max_turns: 4
-  timeout_s: 30.0
-  use_docker: false
+  env_id: null                # Hub repo/Space ID or local environment path
+  base_url: null              # Explicit HTTP URL for openenv / nemo_gym servers
+  tools: []                   # Optional fallback tool names (used by nemo_gym)
+  max_turns: 4                # Max agent <-> environment turns per rollout
+  timeout_s: 30.0             # Per-step HTTP / sandbox execution timeout
+  use_docker: false           # Run Harbor tasks inside their task Dockerfile container
 
 optim:
   muon_lr: 0.001
@@ -30,7 +31,7 @@ optim:
   wsd_decay_ratio: 0.2
 
 log:
-  backend: console
+  backend: console            # console | wandb
   project: mini-llm
   run_name: grpo
   log_interval: 5
@@ -41,17 +42,17 @@ checkpoint:
   keep_last_n: 3
 
 max_steps: 1000
-num_generations: 8
-num_iterations: 2
-mini_batch_size: 16
-max_new_tokens: 1024
-temperature: 0.8
-top_p: 0.95
-clip_eps_low: 0.2
-clip_eps_high: 0.28
-importance_sampling: gspo
-kl_beta: 0.0
-batch_size: 8
-reward_type: auto
-enable_thinking: true
+num_generations: 8            # Rollouts sampled per prompt for group-relative advantages
+num_iterations: 2             # Policy update epochs per rollout batch (activates IS clipping)
+mini_batch_size: 16           # Rollouts per inner optimizer step (0 = full rollout batch)
+max_new_tokens: 1024          # Max tokens generated per rollout
+temperature: 0.8              # Rollout sampling temperature
+top_p: 0.95                   # Nucleus sampling cutoff for rollouts
+clip_eps_low: 0.2             # Lower importance-ratio clip bound (1 - clip_eps_low)
+clip_eps_high: 0.28           # DAPO clip-higher upper bound (1 + clip_eps_high)
+importance_sampling: gspo     # Importance ratio mode: gspo (sequence-level) | token
+kl_beta: 0.0                  # KL penalty to frozen reference policy (0 skips ref model)
+batch_size: 8                 # Prompts per optimization step
+reward_type: auto             # Verifier mode: auto | math | code | exact | format
+enable_thinking: true         # Prompt rollouts with <think>...</think> reasoning
 seed: 42

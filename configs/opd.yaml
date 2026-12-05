@@ -7,13 +7,13 @@ teachers:
     dataset_name: org/math-rlvr
     split: train
     max_docs: 10000
-    weight: 1.0
+    weight: 1.0               # Relative sampling weight across teacher domains
     env:
       backend: none
 
   - domain: code
     model: checkpoints/grpo_code/latest
-    dataset_name: ""
+    dataset_name: ""          # Empty = load tasks directly from the environment
     split: train
     max_docs: 10000
     weight: 1.0
@@ -55,7 +55,7 @@ optim:
   wsd_decay_ratio: 0.2
 
 log:
-  backend: console
+  backend: console            # console | wandb
   project: mini-llm
   run_name: opd
   log_interval: 10
@@ -66,11 +66,11 @@ checkpoint:
   keep_last_n: 3
 
 max_steps: 1000
-max_new_tokens: 1024
-temperature: 0.8
-top_p: 0.95
-kl_coef: 1.0
-batch_size: 8
+max_new_tokens: 1024          # Max student tokens generated per on-policy rollout
+temperature: 0.8              # Student rollout sampling temperature
+top_p: 0.95                   # Nucleus sampling cutoff for student rollouts
+kl_coef: 1.0                  # Weight on token-level reverse-KL distillation loss
+batch_size: 8                 # Student rollouts per optimization step
 enable_thinking: true
 offload_teachers_to_cpu: false # Keep teacher weights in RAM between scoring passes to save VRAM
 seed: 42
